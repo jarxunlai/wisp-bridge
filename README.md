@@ -42,7 +42,50 @@ flowchart LR
 
 ---
 
-## 快速开始
+## 🤖 给 AI Agent 的一键安装与更新 Prompt（复制即用）
+
+如果你正在使用 **Codex、Claude Code、Antigravity、Cursor、Windsurf、ChatGPT Agent** 或任何具备终端 / 浏览器操作能力的 AI 助手，直接复制下方对应 Prompt 发给它即可全自动完成安装、升级或排障。
+
+### 1. 首次全自动安装（或覆盖更新到最新版）
+
+```text
+请帮我在本机安装或更新开源项目 Wisp Bridge（https://github.com/jarxunlai/wisp-bridge），并完成端到端联调验证：
+
+1. 检查已有安装：
+   - 先检查本机是否已有正在运行的 `wisp_bridge` 进程，或存在 Windows 启动项快捷方式 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\WispStudyBridge.lnk`；若有，定位其所在安装目录以便原地升级（升级前先停止旧的 `wisp_bridge` 进程，保留原有的 `logs/` 目录）。
+   - 若为全新安装，默认安装到用户目录下的 `.wisp-bridge` 文件夹（例如 Windows 的 `%USERPROFILE%\.wisp-bridge` 或 macOS/Linux 的 `~/.wisp-bridge`）。
+
+2. 获取并启动本地接收端（监听 `127.0.0.1:19421`）：
+   - Windows 优先路径（免编译）：通过 GitHub Releases 下载最新版的 `wisp-bridge-windows-x64.zip`（https://github.com/jarxunlai/wisp-bridge/releases/latest），解压至安装目录；随后为了同时拿齐最新脚本也可同步最新 `main` 分支的 `wisp-study-bridge.user.js`。执行 `powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1` 配置无黑框开机静默自启并立即在后台拉起 `wisp_bridge.exe --quiet`。
+   - macOS / Linux（或本地已装 Rust 且希望直接跟随 `main` 源码构建）：`git clone https://github.com/jarxunlai/wisp-bridge.git`（若已存在则 `git pull --ff-only`），执行 `cargo build --release`，并在后台启动 `wisp_bridge --quiet`。
+
+3. 本地服务自检（必须验证通过）：
+   - 验证不带请求头访问 `http://127.0.0.1:19421/status` 返回 `HTTP 403`；
+   - 验证携带请求头 `X-Wisp-Bridge: wisp-local-v1` 访问 `http://127.0.0.1:19421/status` 返回 `"ok": true`，并向我汇报识别到的 Wisp Study 数据目录（`dataRoot`）和文献库列表（`libraries`）。
+
+4. 浏览器 Tampermonkey 脚本安装 / 更新：
+   - 如果你有浏览器操作工具：请在浏览器中打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js`（或 `https://raw.githubusercontent.com/jarxunlai/wisp-bridge/main/wisp-study-bridge.user.js`），协助触发或点击 Tampermonkey 的「安装 / 重新安装 / 更新」按钮；若浏览器尚未安装 Tampermonkey，或 Edge / Chrome 尚未在扩展管理页开启 Tampermonkey 的「允许用户脚本（Allow User Scripts）/ 开发人员模式」，请明确提示我开启。
+   - 如果你只有终端权限：请直接调用系统默认浏览器打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js`（Windows 用 `Start-Process`，macOS 用 `open`，Linux 用 `xdg-open`），提醒我在弹出的 Tampermonkey 页面点一下「安装 / 更新」即可。
+```
+
+### 2. 日常快速同步上游更新 Prompt
+
+```text
+请帮我将本机的 Wisp Bridge 更新到 https://github.com/jarxunlai/wisp-bridge 的最新版本：
+1. 找到本机当前运行的 `wisp_bridge` 所在目录并停止旧进程；
+2. Windows 下拉取最新 GitHub Release 的 `wisp-bridge-windows-x64.zip` 及 `main` 分支最新的 `wisp-study-bridge.user.js` 覆盖更新（或如果是 Git 克隆目录，执行 `git pull --ff-only` 并重新 `cargo build --release` 更新可执行文件）；
+3. 重新在后台静默启动 `wisp_bridge --quiet`，校验 `http://127.0.0.1:19421/status`（带头 `X-Wisp-Bridge: wisp-local-v1`）在线后，用浏览器打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js` 让我一键完成油猴脚本升级。
+```
+
+### 3. 遇到个别新期刊抓不到时的 AI 自动读日志排障 Prompt
+
+```text
+我刚在浏览器用 Wisp Bridge 抓取某篇期刊文献时遇到了漏抓或报错。请你直接读取 Wisp Bridge 安装目录下的 `logs/bridge.log` 和 `logs/bridge.jsonl`（或检查 `http://127.0.0.1:19421/logs`），根据候选链接快照、HTTP 状态码、重定向链和响应首部预览定位原因，并优化 `wisp-study-bridge.user.js` 或 `src/main.rs`。
+```
+
+---
+
+## 手动快速开始
 
 ### 方式一：Windows 开箱即用（推荐）
 
