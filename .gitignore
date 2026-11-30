@@ -1,0 +1,9 @@
+/target/
+/logs/
+/.cargo/
+Cargo.lock
+*.exe
+*.pdb
+*.zip
+.DS_Store
+Thumbs.db
