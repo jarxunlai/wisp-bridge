@@ -1,24 +1,25 @@
 use anyhow::{Context, Result, anyhow, bail};
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
-use wisp_core::libraries::{self, LibraryInfo};
-use wisp_core::lookup::{self, Identifier};
-use wisp_core::model::{Paper, normalize_doi, normalize_pmid, strip_markup, title_key};
-use wisp_core::settings::{Session, Settings, default_root, session_file, settings_file};
-use wisp_core::store::Store;
-use wisp_core::{docx, fulltext, openaccess, table, webpage};
 
 const DEFAULT_PORT: u16 = 19421;
 const BRIDGE_HEADER: &str = "wisp-local-v1";
+const SUPPORTED_CONTRACT: u32 = 1;
+const MCP_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_BODY_BYTES: usize = 200 << 20; // 200 MB
 const NOTE_MAX_CHARS: usize = 200;
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -57,6 +58,47 @@ struct IncomingFile {
     trace: Value,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiscoveryFile {
+    wisp: Option<PathBuf>,
+    #[serde(default)]
+    app_version: String,
+    contract: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ResolvedWisp {
+    path: PathBuf,
+    app_version: Option<String>,
+    contract: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct McpServerMeta {
+    wisp_path: PathBuf,
+    app_version: String,
+    contract: u32,
+}
+
+struct ActiveMcp {
+    resolved: ResolvedWisp,
+    app_version: String,
+    contract: u32,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<Mutex<String>>,
+    next_id: u64,
+    last_used: Instant,
+}
+
+struct McpPool {
+    cli_override: Option<PathBuf>,
+    idle_timeout: Duration,
+    inner: Mutex<Option<ActiveMcp>>,
+}
+
 struct RawHttp {
     method: String,
     target: String,
@@ -64,58 +106,588 @@ struct RawHttp {
     body: Vec<u8>,
 }
 
+struct TempStagingDir {
+    dir: PathBuf,
+}
+
+impl TempStagingDir {
+    fn create() -> Result<Self> {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("wisp-bridge-{pid}-{nanos}-{seq}"));
+        std::fs::create_dir_all(&dir).with_context(|| format!("无法创建临时目录 {}", dir.display()))?;
+        Ok(Self { dir })
+    }
+}
+
+impl Drop for TempStagingDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct StagedFile {
+    temp_path: PathBuf,
+    actual_kind: &'static str,
+    save_name: String,
+    note: String,
+    origin_url: String,
+    source: String,
+}
+
 fn main() -> Result<()> {
     let mut port = std::env::var("WISP_BRIDGE_PORT").ok().and_then(|v| v.parse::<u16>().ok()).unwrap_or(DEFAULT_PORT);
     let mut quiet = false;
+    let mut wisp_override: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--port" | "-p" => {
                 port = args.next().and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("--port 需要 1–65535 的端口号"))?;
             }
+            "--wisp" | "-w" => {
+                let p = args.next().ok_or_else(|| anyhow!("--wisp 需要指定 wisp 可执行文件路径"))?;
+                wisp_override = Some(PathBuf::from(p));
+            }
             "--quiet" | "-q" => quiet = true,
+            "--version" | "-V" => {
+                println!("wisp_bridge {}", env!("CARGO_PKG_VERSION"));
+                return Ok(());
+            }
             "--help" | "-h" => {
-                println!("Wisp Study Local Browser Bridge\nUsage: wisp_bridge [--port 19421] [--quiet]");
+                println!(
+                    "Wisp Study Local Browser Bridge v{}\nUsage: wisp_bridge [--port 19421] [--wisp <path>] [--quiet]",
+                    env!("CARGO_PKG_VERSION")
+                );
                 return Ok(());
             }
             other => bail!("未知参数：{other}"),
         }
     }
 
-    if let Ok(settings) = Settings::load(&settings_file()) {
-        wisp_net::set_proxy(&settings.proxy);
-        wisp_net::set_contact(settings.contact());
-    }
-
     let addr = format!("127.0.0.1:{port}");
     let listener = TcpListener::bind(&addr).with_context(|| format!("无法监听 {addr}（可能已有另一个 wisp_bridge 正在运行）"))?;
+    let mcp = Arc::new(McpPool::new(wisp_override, MCP_IDLE_TIMEOUT));
+    McpPool::spawn_idle_reaper(&mcp);
+
     if !quiet {
-        let root = current_data_root();
-        println!("Wisp Study Bridge 已启动：http://{addr}");
-        println!("数据目录：{}", root.display());
-        println!("请在浏览器（Tampermonkey）打开文献页面点击右下角「Wisp」浮标即可一键入库。按 Ctrl+C 退出。");
+        println!("Wisp Study Bridge v{} 已启动：http://{addr}", env!("CARGO_PKG_VERSION"));
+        match resolve_wisp_binary(mcp.cli_override.as_deref()) {
+            Ok(w) => println!(
+                "已定位 wisp：{}（版本：{}）",
+                w.path.display(),
+                w.app_version.as_deref().unwrap_or("待握手确认")
+            ),
+            Err(err) => println!("提示：{err:#}"),
+        }
+        println!("请在浏览器（Tampermonkey）打开文献页面点击右下角「W」浮标即可一键入库。按 Ctrl+C 退出。");
     }
 
-    let lock = Arc::new(Mutex::new(()));
+    let req_lock = Arc::new(Mutex::new(()));
     for stream in listener.incoming().flatten() {
-        let lock = lock.clone();
+        let req_lock = req_lock.clone();
+        let mcp = mcp.clone();
         std::thread::spawn(move || {
-            let _ = handle_connection(stream, &lock, quiet);
+            let _ = handle_connection(stream, &req_lock, &mcp, quiet);
         });
     }
     Ok(())
 }
 
-fn current_data_root() -> PathBuf {
-    let default = default_root();
-    Settings::load(&settings_file()).map(|s| s.data_root(&default)).unwrap_or(default)
+impl McpPool {
+    fn new(cli_override: Option<PathBuf>, idle_timeout: Duration) -> Self {
+        Self {
+            cli_override,
+            idle_timeout,
+            inner: Mutex::new(None),
+        }
+    }
+
+    fn spawn_idle_reaper(pool: &Arc<Self>) {
+        let weak = Arc::downgrade(pool);
+        let tick = (pool.idle_timeout / 4).clamp(Duration::from_millis(40), Duration::from_secs(15));
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(tick);
+                let Some(pool) = weak.upgrade() else { break };
+                let expired = {
+                    let mut guard = pool.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard.as_ref().is_some_and(|a| a.last_used.elapsed() >= pool.idle_timeout) {
+                        guard.take()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(active) = expired {
+                    shutdown_active(active);
+                }
+            }
+        });
+    }
+
+    fn call_tool(&self, name: &str, arguments: Value) -> Result<(Value, McpServerMeta)> {
+        let resolved = resolve_wisp_binary(self.cli_override.as_deref())?;
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+
+        if let Some(existing) = guard.as_mut() {
+            let stale_target = existing.resolved != resolved;
+            let timed_out = existing.last_used.elapsed() >= self.idle_timeout;
+            let exited = !matches!(existing.child.try_wait(), Ok(None));
+            if (stale_target || timed_out || exited)
+                && let Some(old) = guard.take()
+            {
+                shutdown_active(old);
+            }
+        }
+
+        let reused = guard.is_some();
+        if guard.is_none() {
+            *guard = Some(spawn_mcp_session(&resolved)?);
+        }
+
+        let first_try = send_tool_rpc(guard.as_mut().expect("session initialized"), name, &arguments);
+        match first_try {
+            Ok(val) => {
+                let active = guard.as_mut().expect("session alive");
+                active.last_used = Instant::now();
+                let meta = McpServerMeta {
+                    wisp_path: active.resolved.path.clone(),
+                    app_version: active.app_version.clone(),
+                    contract: active.contract,
+                };
+                Ok((val, meta))
+            }
+            Err(RpcError::Transport(err)) if reused => {
+                if let Some(dead) = guard.take() {
+                    shutdown_active(dead);
+                }
+                let mut fresh = spawn_mcp_session(&resolved).with_context(|| format!("wisp mcp 断线重连失败（上次传输异常：{err:#}）"))?;
+                let res = send_tool_rpc(&mut fresh, name, &arguments);
+                match res {
+                    Ok(val) => {
+                        fresh.last_used = Instant::now();
+                        let meta = McpServerMeta {
+                            wisp_path: fresh.resolved.path.clone(),
+                            app_version: fresh.app_version.clone(),
+                            contract: fresh.contract,
+                        };
+                        *guard = Some(fresh);
+                        Ok((val, meta))
+                    }
+                    Err(RpcError::Transport(e)) => {
+                        shutdown_active(fresh);
+                        Err(e)
+                    }
+                    Err(RpcError::Tool(e)) => {
+                        fresh.last_used = Instant::now();
+                        *guard = Some(fresh);
+                        Err(e)
+                    }
+                }
+            }
+            Err(RpcError::Transport(err)) => {
+                if let Some(dead) = guard.take() {
+                    shutdown_active(dead);
+                }
+                Err(err)
+            }
+            Err(RpcError::Tool(err)) => {
+                if let Some(active) = guard.as_mut() {
+                    active.last_used = Instant::now();
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn has_active_session(&self) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(active) = guard.as_mut() {
+            matches!(active.child.try_wait(), Ok(None))
+        } else {
+            false
+        }
+    }
 }
 
-fn current_session() -> Session {
-    std::fs::read(session_file()).ok().and_then(|b| serde_json::from_slice::<Session>(&b).ok()).unwrap_or_default()
+enum RpcError {
+    Transport(anyhow::Error),
+    Tool(anyhow::Error),
 }
 
-fn handle_connection(mut stream: TcpStream, lock: &Mutex<()>, quiet: bool) -> Result<()> {
+fn spawn_mcp_session(resolved: &ResolvedWisp) -> Result<ActiveMcp> {
+    let mut cmd = Command::new(&resolved.path);
+    cmd.arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = cmd.spawn().with_context(|| format!("无法启动 wisp mcp 子进程：{}", resolved.path.display()))?;
+    let stdin = child.stdin.take().ok_or_else(|| anyhow!("无法获取 wisp mcp 标准输入"))?;
+    let stdout = child.stdout.take().ok_or_else(|| anyhow!("无法获取 wisp mcp 标准输出"))?;
+    let stderr = child.stderr.take().ok_or_else(|| anyhow!("无法获取 wisp mcp 标准错误"))?;
+
+    let stderr_tail = Arc::new(Mutex::new(String::new()));
+    let stderr_sink = stderr_tail.clone();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stderr);
+        for line in reader.lines().map_while(std::result::Result::ok) {
+            let mut buf = stderr_sink.lock().unwrap_or_else(|p| p.into_inner());
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(&line);
+            if buf.len() > 2048 {
+                let drain_to = buf.char_indices().find(|(i, _)| buf.len() - *i <= 1536).map_or(0, |(i, _)| i);
+                buf.drain(..drain_to);
+            }
+        }
+    });
+
+    let mut active = ActiveMcp {
+        resolved: resolved.clone(),
+        app_version: resolved.app_version.clone().unwrap_or_default(),
+        contract: resolved.contract.unwrap_or(0),
+        child,
+        stdin: Some(stdin),
+        stdout: BufReader::new(stdout),
+        stderr_tail,
+        next_id: 2,
+        last_used: Instant::now(),
+    };
+
+    let init_req = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {
+                "name": "wisp-bridge",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        }
+    });
+
+    let reply = match write_and_read_rpc(&mut active, &init_req) {
+        Ok(r) => r,
+        Err(err) => {
+            let detail = stderr_note(&active.stderr_tail);
+            shutdown_active(active);
+            bail!("wisp mcp 初始化握手失败：{err:#}{detail}");
+        }
+    };
+
+    if let Some(err_obj) = reply.get("error") {
+        let msg = err_obj["message"].as_str().unwrap_or("未知 MCP 初始化错误").to_string();
+        shutdown_active(active);
+        bail!("wisp mcp 初始化返回错误：{msg}");
+    }
+
+    let server_info = &reply["result"]["serverInfo"];
+    let app_version = server_info["version"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from)
+        .or_else(|| resolved.app_version.clone())
+        .unwrap_or_else(|| "未知版本".into());
+
+    let Some(contract) = server_info["contract"].as_u64().and_then(|v| u32::try_from(v).ok()) else {
+        shutdown_active(active);
+        bail!(
+            "检测到旧版 Wisp Study（v{app_version}），尚不支持对外扩展约定（contract v{SUPPORTED_CONTRACT}）。请将 Wisp Study 升级至 v0.26.0 或更高版本后再使用本版 wisp_bridge。"
+        );
+    };
+
+    if contract != SUPPORTED_CONTRACT {
+        shutdown_active(active);
+        bail!(
+            "当前 Wisp Study 对外约定版本为 v{contract}（应用 v{app_version}），而本版 wisp_bridge (v{}) 仅支持约定 v{SUPPORTED_CONTRACT}。为避免写坏文献库，请更新 wisp_bridge。",
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+
+    active.app_version = app_version;
+    active.contract = contract;
+
+    let initialized_notif = json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized"
+    });
+    if let Err(err) = write_rpc_line(&mut active, &initialized_notif) {
+        shutdown_active(active);
+        bail!("发送 MCP initialized 通知失败：{err:#}");
+    }
+
+    Ok(active)
+}
+
+fn write_rpc_line(active: &mut ActiveMcp, msg: &Value) -> Result<()> {
+    let stdin = active.stdin.as_mut().ok_or_else(|| anyhow!("wisp mcp 标准输入已关闭"))?;
+    let mut line = serde_json::to_vec(msg)?;
+    line.push(b'\n');
+    stdin.write_all(&line).context("写入 wisp mcp 管道失败")?;
+    stdin.flush().context("刷新 wisp mcp 管道失败")?;
+    Ok(())
+}
+
+fn write_and_read_rpc(active: &mut ActiveMcp, msg: &Value) -> Result<Value> {
+    write_rpc_line(active, msg)?;
+    loop {
+        let mut resp_line = String::new();
+        let n = active.stdout.read_line(&mut resp_line).context("读取 wisp mcp 应答失败")?;
+        if n == 0 {
+            bail!("wisp mcp 子进程已退出（EOF）");
+        }
+        let trimmed = resp_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(trimmed).with_context(|| format!("解析 wisp mcp JSON 应答失败：{trimmed}"))?;
+        if parsed.get("id").is_none() {
+            // Skip server notifications if any ever arrive.
+            continue;
+        }
+        return Ok(parsed);
+    }
+}
+
+fn send_tool_rpc(active: &mut ActiveMcp, name: &str, arguments: &Value) -> std::result::Result<Value, RpcError> {
+    let req_id = active.next_id;
+    active.next_id += 1;
+    let req = json!({
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "tools/call",
+        "params": {
+            "name": name,
+            "arguments": arguments
+        }
+    });
+
+    let reply = write_and_read_rpc(active, &req).map_err(|e| {
+        let detail = stderr_note(&active.stderr_tail);
+        RpcError::Transport(anyhow!("{e:#}{detail}"))
+    })?;
+
+    if let Some(err_obj) = reply.get("error") {
+        let msg = err_obj["message"].as_str().unwrap_or("未知协议错误");
+        return Err(RpcError::Tool(anyhow!("wisp mcp 调用 {name} 协议错误：{msg}")));
+    }
+
+    let result = &reply["result"];
+    if result["isError"].as_bool() == Some(true) {
+        let msg = result["content"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|c| c["text"].as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("wisp 工具执行失败");
+        return Err(RpcError::Tool(anyhow!("{msg}")));
+    }
+
+    if !result["structuredContent"].is_null() {
+        return Ok(result["structuredContent"].clone());
+    }
+    if let Some(text) = result["content"].as_array().and_then(|a| a.first()).and_then(|c| c["text"].as_str())
+        && let Ok(val) = serde_json::from_str::<Value>(text)
+    {
+        return Ok(val);
+    }
+    Ok(json!({}))
+}
+
+fn stderr_note(stderr_tail: &Arc<Mutex<String>>) -> String {
+    let s = stderr_tail.lock().unwrap_or_else(|p| p.into_inner()).trim().to_string();
+    if s.is_empty() { String::new() } else { format!("（stderr: {s}）") }
+}
+
+fn shutdown_active(mut active: ActiveMcp) {
+    // Drop stdin first so `wisp mcp` sees clean EOF on stdin and exits 0 immediately.
+    drop(active.stdin.take());
+    for _ in 0..25 {
+        if matches!(active.child.try_wait(), Ok(Some(_)) | Err(_)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = active.child.kill();
+    let _ = active.child.wait();
+}
+
+fn config_dirs() -> Vec<PathBuf> {
+    if let Ok(home) = std::env::var("WISP_STUDY_HOME")
+        && !home.trim().is_empty()
+    {
+        return vec![PathBuf::from(home.trim())];
+    }
+    let mut out = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA")
+            && !appdata.trim().is_empty()
+        {
+            let base = PathBuf::from(appdata);
+            out.push(base.join("WispStudy"));
+            out.push(base.join("WispPaper"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            let base = PathBuf::from(home).join("Library").join("Application Support");
+            out.push(base.join("WispStudy"));
+            out.push(base.join("WispPaper"));
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let base = std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()).map(|h| PathBuf::from(h).join(".config")));
+        if let Some(base) = base {
+            out.push(base.join("WispStudy"));
+            out.push(base.join("WispPaper"));
+        }
+    }
+    out
+}
+
+fn resolve_wisp_binary(cli_override: Option<&Path>) -> Result<ResolvedWisp> {
+    if let Some(p) = cli_override {
+        if p.is_file() {
+            return Ok(ResolvedWisp { path: p.to_path_buf(), app_version: None, contract: None });
+        }
+        bail!("--wisp 指定的路径不存在或不是文件：{}", p.display());
+    }
+
+    if let Ok(env_bin) = std::env::var("WISP_BIN")
+        && !env_bin.trim().is_empty()
+    {
+        let p = PathBuf::from(env_bin.trim());
+        if p.is_file() {
+            return Ok(ResolvedWisp { path: p, app_version: None, contract: None });
+        }
+        bail!("环境变量 WISP_BIN 指定的路径不存在或不是文件：{}", p.display());
+    }
+
+    let cfg_dirs = config_dirs();
+    // Follow WispStudy's settings resolution: if WispStudy config folder exists, prefer it; otherwise fall back to legacy WispPaper.
+    let ordered_dirs: Vec<&PathBuf> = if cfg_dirs.len() >= 2 && cfg_dirs[0].is_dir() {
+        vec![&cfg_dirs[0], &cfg_dirs[1]]
+    } else if cfg_dirs.len() >= 2 && cfg_dirs[1].is_dir() {
+        vec![&cfg_dirs[1], &cfg_dirs[0]]
+    } else {
+        cfg_dirs.iter().collect()
+    };
+
+    let mut null_discovery_version: Option<String> = None;
+    for dir in &ordered_dirs {
+        let cli_json = dir.join("cli.json");
+        let Ok(raw) = std::fs::read(&cli_json) else { continue };
+        let Ok(disc) = serde_json::from_slice::<DiscoveryFile>(&raw) else { continue };
+
+        if let Some(c) = disc.contract
+            && c != SUPPORTED_CONTRACT
+        {
+            let ver = if disc.app_version.trim().is_empty() { "未知版本" } else { disc.app_version.trim() };
+            bail!(
+                "当前 Wisp Study 对外约定版本为 v{c}（应用 v{ver}），而本版 wisp_bridge (v{}) 仅支持约定 v{SUPPORTED_CONTRACT}。为避免写坏文献库，请更新 wisp_bridge。",
+                env!("CARGO_PKG_VERSION")
+            );
+        }
+
+        let app_ver = (!disc.app_version.trim().is_empty()).then(|| disc.app_version.trim().to_string());
+        if let Some(wisp_path) = disc.wisp {
+            if wisp_path.is_file() {
+                return Ok(ResolvedWisp {
+                    path: wisp_path,
+                    app_version: app_ver,
+                    contract: disc.contract,
+                });
+            }
+        } else {
+            null_discovery_version = app_ver;
+        }
+    }
+
+    // When WISP_STUDY_HOME is explicitly set, keep resolution strictly isolated to that home.
+    let isolated_home = std::env::var("WISP_STUDY_HOME").is_ok_and(|v| !v.trim().is_empty());
+    if !isolated_home {
+        for cand in default_install_candidates() {
+            if cand.is_file() {
+                return Ok(ResolvedWisp { path: cand, app_version: None, contract: None });
+            }
+        }
+        if let Some(in_path) = find_in_system_path() {
+            return Ok(ResolvedWisp { path: in_path, app_version: None, contract: None });
+        }
+    }
+
+    if let Some(ver) = null_discovery_version {
+        bail!("Wisp Study (v{ver}) 的 cli.json 中 wisp 路径为空，请确认安装包内包含 wisp 可执行文件，或设置环境变量 WISP_BIN。");
+    }
+
+    let has_legacy_settings = ordered_dirs.iter().any(|d| d.join("settings.json").is_file());
+    if has_legacy_settings {
+        bail!(
+            "已检测到 Wisp Study 配置目录，但尚未生成 cli.json。请将 Wisp Study 升级至支持扩展约定 v1 的正式版（v0.26.0+）并启动一次客户端，或通过环境变量 WISP_BIN 指定 wisp 路径。"
+        );
+    }
+
+    bail!("未找到 Wisp Study 的 wisp 命令行工具（cli.json 不存在）。请先安装并启动一次 Wisp Study（v0.26.0+），或通过环境变量 WISP_BIN 指定 wisp 路径。")
+}
+
+fn default_install_candidates() -> Vec<PathBuf> {
+    let mut cands = Vec::new();
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            let programs = PathBuf::from(local).join("Programs");
+            cands.push(programs.join("WispStudy").join("wisp.exe"));
+            cands.push(programs.join("Wisp Study").join("wisp.exe"));
+        }
+        if let Ok(pf) = std::env::var("ProgramFiles")
+            && !pf.trim().is_empty()
+        {
+            cands.push(PathBuf::from(pf).join("WispStudy").join("wisp.exe"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        cands.push(PathBuf::from("/Applications/Wisp Study.app/Contents/MacOS/wisp"));
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+        {
+            cands.push(PathBuf::from(home).join("Applications/Wisp Study.app/Contents/MacOS/wisp"));
+        }
+    }
+    cands
+}
+
+fn find_in_system_path() -> Option<PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    let bin_name = format!("wisp{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&path_var).map(|d| d.join(&bin_name)).find(|p| p.is_file())
+}
+
+fn handle_connection(mut stream: TcpStream, req_lock: &Mutex<()>, mcp: &Arc<McpPool>, quiet: bool) -> Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(60)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let req = match read_http(&mut stream) {
@@ -175,11 +747,19 @@ fn handle_connection(mut stream: TcpStream, lock: &Mutex<()>, quiet: bool) -> Re
 
     let params: HashMap<String, String> = parsed_url.query_pairs().map(|(k, v)| (k.into_owned(), v.into_owned())).collect();
 
-    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let _guard = req_lock.lock().unwrap_or_else(|p| p.into_inner());
     let (status, body) = match (req.method.as_str(), path) {
-        ("GET", "/status") => match handle_status(&params) {
+        ("GET", "/status") => match handle_status(mcp, &params) {
             Ok(val) => (200, val),
-            Err(err) => (500, json!({"ok": false, "error": format!("{err:#}")})),
+            Err(err) => (
+                503,
+                json!({
+                    "ok": false,
+                    "bridgeOnline": true,
+                    "bridgeVersion": env!("CARGO_PKG_VERSION"),
+                    "error": format!("{err:#}")
+                }),
+            ),
         },
         ("POST", "/log") => match serde_json::from_slice::<Value>(&req.body) {
             Ok(entry) => {
@@ -188,7 +768,10 @@ fn handle_connection(mut stream: TcpStream, lock: &Mutex<()>, quiet: bool) -> Re
             }
             Err(err) => (400, json!({"ok": false, "error": format!("日志 JSON 解析失败：{err}")})),
         },
-        ("POST", "/ingest") => match serde_json::from_slice::<IngestRequest>(&req.body).context("请求 JSON 解析失败").and_then(handle_ingest) {
+        ("POST", "/ingest") => match serde_json::from_slice::<IngestRequest>(&req.body)
+            .context("请求 JSON 解析失败")
+            .and_then(|r| handle_ingest(mcp, r))
+        {
             Ok(val) => {
                 if !quiet {
                     println!(
@@ -202,9 +785,10 @@ fn handle_connection(mut stream: TcpStream, lock: &Mutex<()>, quiet: bool) -> Re
                 (200, val)
             }
             Err(err) => {
+                let ts = now_iso();
                 append_log_record(
-                    &json!({"ts": wisp_core::time::now_iso(), "event": "ingest_error", "error": format!("{err:#}")}),
-                    &format!("[{}] [INGEST_ERROR] {err:#}\n", wisp_core::time::now_iso()),
+                    &json!({"ts": ts, "event": "ingest_error", "error": format!("{err:#}")}),
+                    &format!("[{ts}] [INGEST_ERROR] {err:#}\n"),
                 );
                 (400, json!({"ok": false, "error": format!("{err:#}")}))
             }
@@ -294,6 +878,7 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let bytes = serde_json::to_vec(body)?;
@@ -307,138 +892,212 @@ fn write_json(stream: &mut TcpStream, status: u16, body: &Value) -> Result<()> {
     Ok(())
 }
 
-fn list_usable_libraries() -> (PathBuf, Session, Vec<LibraryInfo>) {
-    let root = current_data_root();
-    let session = current_session();
-    let mut libs = libraries::shelved(&root);
-    if libs.is_empty() {
-        libs = libraries::list(&root);
-    } else if !session.library.is_empty()
-        && !libs.iter().any(|l| l.id == session.library)
-        && let Some(draft) = libraries::list(&root).into_iter().find(|l| l.id == session.library)
+fn pick_library<'a>(libs: &'a [Value], requested: &str, open_lib: &str) -> Option<&'a Value> {
+    let req_trim = requested.trim();
+    if !req_trim.is_empty() {
+        return libs
+            .iter()
+            .find(|l| l["id"].as_str() == Some(req_trim) || l["name"].as_str() == Some(req_trim));
+    }
+    if !open_lib.trim().is_empty()
+        && let Some(active) = libs.iter().find(|l| l["id"].as_str() == Some(open_lib.trim()))
     {
-        libs.insert(0, draft);
-    }
-    (root, session, libs)
-}
-
-fn pick_library<'a>(libs: &'a [LibraryInfo], requested: &str, session_lib: &str) -> Option<&'a LibraryInfo> {
-    if !requested.trim().is_empty() {
-        return libs.iter().find(|l| l.id == requested.trim() || l.name == requested.trim());
-    }
-    if !session_lib.is_empty() && let Some(active) = libs.iter().find(|l| l.id == session_lib) {
         return Some(active);
     }
     libs.first()
 }
 
-fn find_matching_paper(store: &Store, doi: &str, pmid: &str, title: &str) -> Result<Option<(Paper, bool)>> {
-    let norm_doi = normalize_doi(doi);
-    let norm_pmid = normalize_pmid(pmid);
-    let tkey = title_key(title);
-    if norm_doi.is_empty() && norm_pmid.is_empty() && tkey.is_empty() {
-        return Ok(None);
+fn clean_doi_param(raw: &str) -> String {
+    let mut s = raw.trim();
+    for prefix in [
+        "https://doi.org/",
+        "http://doi.org/",
+        "https://dx.doi.org/",
+        "http://dx.doi.org/",
+        "doi:",
+        "DOI:",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
+            break;
+        }
     }
-    let inbox_ids: std::collections::HashSet<String> = store.inbox()?.into_iter().map(|p| p.id).collect();
-    let all = store.papers_with_inbox()?;
-    if !norm_doi.is_empty() && let Some(p) = all.iter().find(|p| normalize_doi(&p.doi) == norm_doi) {
-        return Ok(Some((p.clone(), inbox_ids.contains(&p.id))));
-    }
-    if !norm_pmid.is_empty() && let Some(p) = all.iter().find(|p| normalize_pmid(&p.pmid) == norm_pmid) {
-        return Ok(Some((p.clone(), inbox_ids.contains(&p.id))));
-    }
-    if tkey.len() >= 12 && let Some(p) = all.iter().find(|p| title_key(&p.title) == tkey) {
-        return Ok(Some((p.clone(), inbox_ids.contains(&p.id))));
-    }
-    Ok(None)
+    let s = s.trim_end_matches(['.', ',', ';', ')', ']']);
+    let valid = s.starts_with("10.")
+        && s.split_once('/').is_some_and(|(registrant, suffix)| {
+            registrant.len() >= 4
+                && registrant[3..].bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                && !suffix.is_empty()
+        })
+        && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+    if valid { s.to_string() } else { String::new() }
 }
 
-fn handle_status(params: &HashMap<String, String>) -> Result<Value> {
-    let (root, session, libs) = list_usable_libraries();
+fn clean_pmid_param(raw: &str) -> String {
+    let s = raw.trim();
+    let s = s
+        .strip_prefix("PMID:")
+        .or_else(|| s.strip_prefix("pmid:"))
+        .unwrap_or(s)
+        .trim();
+    if !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit()) {
+        s.to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn clean_title_for_find(raw: &str, has_id: bool) -> String {
+    let t = strip_markup(raw);
+    if t.is_empty() {
+        return String::new();
+    }
+    let low = t.to_ascii_lowercase();
+    let generic = matches!(
+        low.as_str(),
+        "pdf" | "pdf document" | "document" | "untitled" | "article" | "sciencedirect" | "wiley online library" | "just a moment..."
+    );
+    if generic {
+        return String::new();
+    }
+    if !has_id && t.chars().count() < 6 {
+        return String::new();
+    }
+    t
+}
+
+fn build_find_args(lib_id: &str, raw_doi: &str, raw_pmid: &str, raw_title: &str) -> Option<Value> {
+    let doi = clean_doi_param(raw_doi);
+    let pmid = clean_pmid_param(raw_pmid);
+    let title = clean_title_for_find(raw_title, !doi.is_empty() || !pmid.is_empty());
+    if doi.is_empty() && pmid.is_empty() && title.is_empty() {
+        return None;
+    }
+    let mut args = json!({ "library": lib_id });
+    if !doi.is_empty() {
+        args["doi"] = json!(doi);
+    }
+    if !pmid.is_empty() {
+        args["pmid"] = json!(pmid);
+    }
+    if !title.is_empty() {
+        args["title"] = json!(title);
+    }
+    Some(args)
+}
+
+fn handle_status(mcp: &McpPool, params: &HashMap<String, String>) -> Result<Value> {
+    let (libs_res, meta) = mcp.call_tool("list_libraries", json!({}))?;
+    let empty_libs = Vec::new();
+    let libs = libs_res["libraries"].as_array().unwrap_or(&empty_libs);
+    let open_lib = libs_res["openLibrary"].as_str().unwrap_or("");
     let requested_lib = params.get("library").map(String::as_str).unwrap_or("");
-    let chosen = pick_library(&libs, requested_lib, &session.library);
+    let chosen = pick_library(libs, requested_lib, open_lib);
+    let chosen_id = chosen.and_then(|l| l["id"].as_str()).unwrap_or("");
+
     let doi = params.get("doi").map(String::as_str).unwrap_or("");
     let pmid = params.get("pmid").map(String::as_str).unwrap_or("");
     let title = params.get("title").map(String::as_str).unwrap_or("");
 
     let mut matched = Value::Null;
-    if let Some(lib) = chosen
-        && let Ok(store) = Store::open(&lib.dir)
-        && let Some((paper, in_inbox)) = find_matching_paper(&store, doi, pmid, title)?
+    if !chosen_id.is_empty()
+        && let Some(find_args) = build_find_args(chosen_id, doi, pmid, title)
+        && let Ok((found, _)) = mcp.call_tool("find_paper", find_args)
+        && !found["paper"].is_null()
     {
-        let files = store.paper_files(&paper.id).unwrap_or_default();
-        let has_main = files.iter().any(|f| f.kind == "fulltext");
+        let paper = &found["paper"];
+        let empty_files = Vec::new();
+        let files = found["files"].as_array().unwrap_or(&empty_files);
+        let has_main = files.iter().any(|f| f["kind"].as_str() == Some("fulltext"));
         matched = json!({
-            "id": paper.id,
-            "title": paper.title,
-            "fulltext": paper.fulltext,
-            "inInbox": in_inbox,
+            "id": paper["id"],
+            "title": paper["title"],
+            "fulltext": paper["fulltext"],
+            "screening": paper["screening"],
+            "inInbox": paper["inInbox"].as_bool().unwrap_or(false),
+            "inTrash": paper["inTrash"].as_bool().unwrap_or(false),
+            "matchedBy": found["matchedBy"],
             "hasMainPdf": has_main,
-            "files": files.iter().map(|f| json!({
-                "id": f.id,
-                "kind": f.kind,
-                "title": f.title,
-                "format": f.format,
-                "note": f.note,
-                "sizeBytes": f.size_bytes,
-            })).collect::<Vec<_>>(),
+            "files": files,
         });
     }
 
     Ok(json!({
         "ok": true,
         "bridgeVersion": env!("CARGO_PKG_VERSION"),
-        "dataRoot": root,
-        "defaultLibrary": chosen.map(|l| l.id.as_str()).unwrap_or(""),
-        "sessionPaper": session.paper,
-        "libraries": libs.iter().map(|l| json!({
-            "id": l.id,
-            "name": l.name,
-            "papers": l.paper_count,
-            "active": l.id == session.library,
-            "draft": l.draft,
-        })).collect::<Vec<_>>(),
+        "wispVersion": meta.app_version,
+        "contract": meta.contract,
+        "wispPath": meta.wisp_path,
+        "defaultLibrary": chosen_id,
+        "openLibrary": libs_res["openLibrary"],
+        "libraries": libs.iter().map(|l| {
+            let id = l["id"].as_str().unwrap_or("");
+            json!({
+                "id": id,
+                "name": l["name"],
+                "papers": l["papers"].as_u64().unwrap_or(0),
+                "active": !open_lib.is_empty() && id == open_lib,
+                "draft": false,
+            })
+        }).collect::<Vec<_>>(),
         "matched": matched,
     }))
 }
 
-fn handle_ingest(req: IngestRequest) -> Result<Value> {
-    let (_, session, libs) = list_usable_libraries();
+fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
+    let (libs_res, _) = mcp.call_tool("list_libraries", json!({}))?;
+    let empty_libs = Vec::new();
+    let libs = libs_res["libraries"].as_array().unwrap_or(&empty_libs);
     if libs.is_empty() {
         bail!("未找到任何 Wisp Study 文献库，请先在 Wisp Study 中创建一个文献库。");
     }
-    let chosen = pick_library(&libs, &req.library_id, &session.library).ok_or_else(|| anyhow!("找不到指定的文献库：{}", req.library_id))?.clone();
-    let mut store = Store::open(&chosen.dir)?;
+    let open_lib = libs_res["openLibrary"].as_str().unwrap_or("");
+    let chosen = pick_library(libs, &req.library_id, open_lib)
+        .ok_or_else(|| anyhow!("找不到指定的文献库：{}", req.library_id))?;
+    let lib_id = chosen["id"].as_str().unwrap_or("").to_string();
+    let lib_name = chosen["name"].as_str().unwrap_or("").to_string();
 
-    let (paper, paper_added) = resolve_or_create_paper(&mut store, &req)?;
-    let existing_files = store.paper_files(&paper.id)?;
-    let existing_ids: std::collections::HashSet<String> = existing_files.iter().map(|f| f.id.clone()).collect();
-    let mut has_fulltext = existing_files.iter().any(|f| f.kind == "fulltext");
+    let (paper, paper_added, existing_files) = resolve_or_create_paper(mcp, &lib_id, &req)?;
+    let paper_id = paper["id"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow!("wisp 未返回有效的文献 ID"))?
+        .to_string();
+    let paper_title = paper["title"].as_str().unwrap_or("").to_string();
 
+    let main_entry: Option<Value> = existing_files.iter().find(|f| f["kind"].as_str() == Some("fulltext")).map(|f| {
+        json!({
+            "resourceId": f["id"],
+            "fileName": f["title"],
+            "kind": f["kind"],
+            "format": f["format"],
+            "sizeBytes": f["sizeBytes"],
+            "note": f["note"],
+        })
+    });
+
+    let staging = TempStagingDir::create()?;
+    let mut staged_list: Vec<StagedFile> = Vec::new();
+    let mut staged_main_name: Option<String> = None;
     let mut saved = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
 
-    for item in &req.files {
-        let bytes = if !item.data_base64.trim().is_empty() {
-            match decode_base64(&item.data_base64) {
-                Ok(b) => b,
-                Err(err) => {
-                    failed.push(json!({"url": item.url, "fileName": item.file_name, "reason": format!("Base64 解码失败：{err}")}));
-                    continue;
-                }
-            }
-        } else if webpage::is_address(&item.url) {
-            match wisp_net::download(&item.url) {
-                Ok(b) => b,
-                Err(err) => {
-                    failed.push(json!({"url": item.url, "fileName": item.file_name, "reason": err}));
-                    continue;
-                }
-            }
-        } else {
-            failed.push(json!({"url": item.url, "fileName": item.file_name, "reason": "既没有文件内容也没有有效网址"}));
+    for (idx, item) in req.files.iter().enumerate() {
+        if item.data_base64.trim().is_empty() {
+            failed.push(json!({
+                "url": item.url,
+                "fileName": item.file_name,
+                "reason": "缺少文件内容（请在浏览器页面内完成拉取后再提交）"
+            }));
             continue;
+        }
+        let bytes = match decode_base64(&item.data_base64) {
+            Ok(b) => b,
+            Err(err) => {
+                failed.push(json!({"url": item.url, "fileName": item.file_name, "reason": format!("Base64 解码失败：{err}")}));
+                continue;
+            }
         };
 
         let want_main = item.kind == "fulltext";
@@ -450,85 +1109,116 @@ fn handle_ingest(req: IngestRequest) -> Result<Value> {
             }
         };
 
-        let pdf_pages = (format == "pdf").then(|| fulltext::pdf_pages(&bytes));
-        let actual_kind = if want_main && !has_fulltext && format == "pdf" { "fulltext" } else { "supplement" };
-        let save_name = if actual_kind == "fulltext" { main_pdf_name(&paper) } else { clean_name };
-        let source = source_label(&item.url, &req.paper.url);
-
-        let mut stored = match store.import_fetched(
-            &paper.id,
-            &save_name,
-            &bytes,
-            actual_kind,
-            if item.url.is_empty() { &req.paper.url } else { &item.url },
-            &source,
-            if actual_kind == "fulltext" { "published" } else { "" },
-        ) {
-            Ok(f) => f,
-            Err(err) => {
-                failed.push(json!({"url": item.url, "fileName": save_name, "reason": format!("{err:#}")}));
+        // Keep single-main-PDF behavior: `wisp add_files` does not auto-demote a second `fulltext`, so filter here.
+        if want_main && format == "pdf" {
+            if let Some(existing_main) = &main_entry {
+                skipped.push(existing_main.clone());
                 continue;
             }
-        };
-
-        if actual_kind == "fulltext" {
-            has_fulltext = true;
-        }
-        let already_had = existing_ids.contains(&stored.id);
-        if let Some(pages) = &pdf_pages {
-            let need_save = if actual_kind == "fulltext" {
-                store.needs_structure(&stored.id).unwrap_or(true)
-            } else {
-                store.fulltext_pages(&stored.id).ok().flatten().is_none()
-            };
-            if need_save {
-                let _ = store.save_fulltext_pages(&stored.id, pages);
+            if let Some(prev_main) = &staged_main_name {
+                skipped.push(json!({
+                    "fileName": prev_main,
+                    "kind": "fulltext",
+                    "format": "pdf",
+                    "sizeBytes": bytes.len(),
+                    "note": "",
+                }));
+                continue;
             }
         }
 
-        let note = if actual_kind == "supplement" && stored.note.is_empty() {
-            let chosen_note = if !item.note.trim().is_empty() {
+        let actual_kind = if want_main && main_entry.is_none() && staged_main_name.is_none() && format == "pdf" {
+            "fulltext"
+        } else {
+            "supplement"
+        };
+        let save_name = if actual_kind == "fulltext" {
+            main_pdf_name_from_paper(&paper)
+        } else {
+            clean_name
+        };
+        let source = source_label(&item.url, &req.paper.url);
+
+        let note = if actual_kind == "supplement" {
+            if !item.note.trim().is_empty() {
                 truncate_chars(item.note.trim(), NOTE_MAX_CHARS)
             } else {
-                infer_note(item, &save_name, &format, &source, pdf_pages.as_ref().and_then(|r| r.as_ref().ok()).map(Vec::as_slice))
-            };
-            if !chosen_note.is_empty() {
-                let _ = store.set_file_note(&stored.id, &chosen_note);
-                stored.note = chosen_note.clone();
+                let page_peer = format == "pdf" && sniff_pdf_peer_review(&bytes);
+                infer_note(item, &save_name, &format, &source, page_peer)
             }
-            chosen_note
         } else {
-            stored.note.clone()
+            String::new()
         };
 
-        let mut entry = json!({
-            "resourceId": stored.id,
-            "fileName": stored.title,
-            "kind": stored.kind,
-            "format": stored.format,
-            "sizeBytes": stored.size_bytes,
-            "note": note,
-        });
-        if let Some(Ok(pages)) = &pdf_pages {
-            entry["pages"] = json!(pages.len());
-        } else if let Some(Err(reason)) = &pdf_pages {
-            entry["textError"] = json!(reason);
+        let temp_path = staging.dir.join(format!("part-{idx:03}.{format}"));
+        if let Err(err) = std::fs::write(&temp_path, &bytes) {
+            failed.push(json!({
+                "url": item.url,
+                "fileName": save_name,
+                "reason": format!("写入本地临时文件失败：{err}")
+            }));
+            continue;
         }
 
-        if already_had {
-            skipped.push(entry);
-        } else {
-            saved.push(entry);
+        if actual_kind == "fulltext" {
+            staged_main_name = Some(save_name.clone());
+        }
+        staged_list.push(StagedFile {
+            temp_path,
+            actual_kind,
+            save_name,
+            note,
+            origin_url: if item.url.trim().is_empty() {
+                req.paper.url.trim().to_string()
+            } else {
+                item.url.trim().to_string()
+            },
+            source,
+        });
+    }
+
+    if !staged_list.is_empty() {
+        let batch_files: Vec<Value> = staged_list.iter().map(staged_to_json).collect();
+        let batch_args = json!({
+            "library": lib_id,
+            "paperId": paper_id,
+            "files": batch_files,
+        });
+
+        match mcp.call_tool("add_files", batch_args) {
+            Ok((add_res, _)) => {
+                collect_add_files_rows(&add_res, &mut saved, &mut skipped);
+            }
+            Err(batch_err) if staged_list.len() > 1 && !format!("{batch_err:#}").contains("回收站") => {
+                // Fault-isolation fallback: if one exotic attachment failed inside `wisp add_files`, isolate it so valid siblings still land.
+                for item in &staged_list {
+                    let single_args = json!({
+                        "library": lib_id,
+                        "paperId": paper_id,
+                        "files": [staged_to_json(item)],
+                    });
+                    match mcp.call_tool("add_files", single_args) {
+                        Ok((single_res, _)) => collect_add_files_rows(&single_res, &mut saved, &mut skipped),
+                        Err(err) => failed.push(json!({
+                            "url": item.origin_url,
+                            "fileName": item.save_name,
+                            "reason": format!("{err:#}"),
+                        })),
+                    }
+                }
+            }
+            Err(err) => return Err(err),
         }
     }
 
     let result = json!({
         "ok": true,
-        "libraryId": chosen.id,
-        "libraryName": chosen.name,
-        "paperId": paper.id,
-        "paperTitle": paper.title,
+        "libraryId": lib_id,
+        "libraryName": lib_name,
+        "paperId": paper_id,
+        "paperTitle": paper_title,
         "paperAdded": paper_added,
+        "inInbox": paper["inInbox"].as_bool().unwrap_or(false),
         "saved": saved,
         "skipped": skipped,
         "failed": failed,
@@ -538,81 +1228,512 @@ fn handle_ingest(req: IngestRequest) -> Result<Value> {
     Ok(result)
 }
 
-fn resolve_or_create_paper(store: &mut Store, req: &IngestRequest) -> Result<(Paper, bool)> {
-    if !req.paper_id.trim().is_empty() {
-        let p = store.get_paper(req.paper_id.trim())?;
-        if store.in_trash(&p.id)? {
-            bail!("「{}」在回收站里，请先在 Wisp Study 回收站恢复它。", p.title);
-        }
-        return Ok((p, false));
+fn staged_to_json(s: &StagedFile) -> Value {
+    let mut obj = json!({
+        "path": s.temp_path,
+        "kind": s.actual_kind,
+        "name": s.save_name,
+    });
+    if !s.note.is_empty() {
+        obj["note"] = json!(s.note);
     }
-
-    if let Some((existing, _)) = find_matching_paper(store, &req.paper.doi, &req.paper.pmid, &req.paper.title)? {
-        if store.in_trash(&existing.id)? {
-            bail!("「{}」在回收站里，请先在 Wisp Study 回收站恢复它。", existing.title);
-        }
-        return Ok((existing, false));
+    if !s.origin_url.is_empty() {
+        obj["url"] = json!(s.origin_url);
     }
-
-    let doi = normalize_doi(&req.paper.doi);
-    let pmid = normalize_pmid(&req.paper.pmid);
-    let page_paper = Paper {
-        title: strip_markup(&req.paper.title),
-        authors: req.paper.authors.trim().to_string(),
-        journal: strip_markup(&req.paper.journal),
-        year: req.paper.year.filter(|y| (1800..=2200).contains(y)),
-        doi: doi.clone(),
-        pmid: pmid.clone(),
-        url: req.paper.url.trim().to_string(),
-        abstract_text: strip_markup(&req.paper.abstract_text),
-        publication_status: if req.paper.url.contains("biorxiv.org") || req.paper.url.contains("medrxiv.org") || req.paper.url.contains("arxiv.org") {
-            "preprint".into()
-        } else {
-            "published".into()
-        },
-        source: "网址导入".into(),
-        ..Default::default()
-    };
-
-    let want_lookup = req.lookup_metadata.unwrap_or(true);
-    let id = if !doi.is_empty() {
-        Some(Identifier::Doi(doi))
-    } else if !pmid.is_empty() {
-        Some(Identifier::Pmid(pmid))
-    } else {
-        None
-    };
-
-    let mut candidate = match id.filter(|_| want_lookup).and_then(|ident| wisp_net::lookup_paper(&ident).ok()) {
-        Some(looked_up) if page_paper.title.is_empty() => looked_up,
-        Some(looked_up) => lookup::merge_lookup(looked_up, page_paper),
-        None => page_paper,
-    };
-    if candidate.title.trim().is_empty() {
-        bail!("库中尚无此文献，且页面未能识别出文献标题或可查询的 DOI / PMID。");
+    if !s.source.is_empty() {
+        obj["source"] = json!(s.source);
     }
-    if candidate.source.is_empty() {
-        candidate.source = "网址导入".into();
-    }
-
-    let mut imported = store.import_papers(vec![candidate])?;
-    if let Some(added) = imported.added.pop() {
-        return Ok((added, true));
-    }
-    if let Some(held) = imported.skipped.pop() {
-        if held.in_trash {
-            bail!("「{}」在回收站里，请先在 Wisp Study 回收站恢复它。", held.title);
-        }
-        return Ok((store.get_paper(&held.existing_id)?, false));
-    }
-    bail!("无法创建或定位该文献条目。");
+    obj
 }
 
-fn main_pdf_name(paper: &Paper) -> String {
-    let base = if paper.authors.trim().is_empty() { paper.title.clone() } else { paper.citation() };
-    let clean: String = base.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { ' ' } else { c }).collect();
+fn collect_add_files_rows(add_res: &Value, saved: &mut Vec<Value>, skipped: &mut Vec<Value>) {
+    let Some(rows) = add_res["files"].as_array() else { return };
+    for row in rows {
+        let mut entry = json!({
+            "resourceId": row["id"],
+            "fileName": row["title"],
+            "kind": row["kind"],
+            "format": row["format"],
+            "sizeBytes": row["sizeBytes"],
+            "note": row["note"].as_str().unwrap_or(""),
+        });
+        if !row["pages"].is_null() {
+            entry["pages"] = row["pages"].clone();
+        }
+        if !row["textError"].is_null() {
+            entry["textError"] = row["textError"].clone();
+        }
+        if row["status"].as_str() == Some("existing") {
+            skipped.push(entry);
+        } else {
+            saved.push(entry);
+        }
+    }
+}
+
+fn resolve_or_create_paper(mcp: &McpPool, lib_id: &str, req: &IngestRequest) -> Result<(Value, bool, Vec<Value>)> {
+    if let Some(find_args) = build_find_args(lib_id, &req.paper.doi, &req.paper.pmid, &req.paper.title) {
+        let (found, _) = mcp.call_tool("find_paper", find_args)?;
+        if !found["paper"].is_null() {
+            let paper = found["paper"].clone();
+            if paper["inTrash"].as_bool() == Some(true) {
+                bail!(
+                    "「{}」在回收站里，请先在 Wisp Study 回收站恢复它。",
+                    paper["title"].as_str().unwrap_or("")
+                );
+            }
+            let files = found["files"].as_array().cloned().unwrap_or_default();
+            return Ok((paper, false, files));
+        }
+    } else if !req.paper_id.trim().is_empty() {
+        // Bare PDF tab without extractable metadata where `/status` or caller supplied an explicit `paperId`.
+        return Ok((
+            json!({"id": req.paper_id.trim(), "title": strip_markup(&req.paper.title), "inInbox": false}),
+            false,
+            Vec::new(),
+        ));
+    }
+
+    let doi = clean_doi_param(&req.paper.doi);
+    let pmid = clean_pmid_param(&req.paper.pmid);
+    let title = strip_markup(&req.paper.title);
+    if doi.is_empty() && pmid.is_empty() && title.is_empty() {
+        bail!("库中尚无此文献，且页面未能识别出文献标题或可查询的 DOI / PMID。");
+    }
+
+    let mut add_args = json!({
+        "library": lib_id,
+        "lookup": req.lookup_metadata.unwrap_or(true),
+    });
+    if !doi.is_empty() {
+        add_args["doi"] = json!(doi);
+    }
+    if !pmid.is_empty() {
+        add_args["pmid"] = json!(pmid);
+    }
+    if !title.is_empty() {
+        add_args["title"] = json!(title);
+    }
+    if !req.paper.authors.trim().is_empty() {
+        add_args["authors"] = json!(req.paper.authors.trim());
+    }
+    let journal = strip_markup(&req.paper.journal);
+    if !journal.is_empty() {
+        add_args["journal"] = json!(journal);
+    }
+    if let Some(y) = req.paper.year.filter(|y| (1800..=2200).contains(y)) {
+        add_args["year"] = json!(y);
+    }
+    let abstract_clean = strip_markup(&req.paper.abstract_text);
+    if !abstract_clean.is_empty() {
+        add_args["abstract"] = json!(abstract_clean);
+    }
+    if !req.paper.url.trim().is_empty() {
+        add_args["url"] = json!(req.paper.url.trim());
+    }
+
+    let (added_res, _) = mcp.call_tool("add_paper", add_args)?;
+    let outcome = added_res["outcome"].as_str().unwrap_or("");
+    let paper = added_res["paper"].clone();
+    match outcome {
+        "in_trash" => bail!(
+            "「{}」在回收站里，请先在 Wisp Study 回收站恢复它。",
+            paper["title"].as_str().unwrap_or("")
+        ),
+        "held" => {
+            // `add_paper` may have matched an existing record after online DOI/PMID lookup; fetch its file list.
+            let files = build_find_args(
+                lib_id,
+                paper["doi"].as_str().unwrap_or(""),
+                paper["pmid"].as_str().unwrap_or(""),
+                paper["title"].as_str().unwrap_or(""),
+            )
+            .and_then(|args| mcp.call_tool("find_paper", args).ok())
+            .and_then(|(f, _)| f["files"].as_array().cloned())
+            .unwrap_or_default();
+            Ok((paper, false, files))
+        }
+        _ => Ok((paper, true, Vec::new())),
+    }
+}
+
+fn author_surname(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some((family, _)) = trimmed.split_once(',') {
+        family.trim()
+    } else {
+        trimmed.split_whitespace().last().unwrap_or("")
+    }
+}
+
+fn main_pdf_name_from_paper(paper: &Value) -> String {
+    let authors_raw = paper["authors"].as_str().unwrap_or("").trim();
+    let title = paper["title"].as_str().unwrap_or("").trim();
+    let year = paper["year"].as_i64();
+
+    let base = if !authors_raw.is_empty() {
+        let parts: Vec<&str> = authors_raw.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let who = match parts.as_slice() {
+            [] => String::new(),
+            [one] => author_surname(one).to_string(),
+            [one, two] => format!("{} & {}", author_surname(one), author_surname(two)),
+            [one, ..] => format!("{} et al.", author_surname(one)),
+        };
+        match (who.is_empty(), year) {
+            (false, Some(y)) => format!("{who} {y}"),
+            (false, None) => who,
+            (true, _) => title.to_string(),
+        }
+    } else {
+        title.to_string()
+    };
+
+    let clean: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     format!("{}.pdf", if clean.is_empty() { "全文".to_string() } else { truncate_chars(&clean, 80) })
+}
+
+fn strip_markup(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut in_tag = false;
+    for c in raw.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' if in_tag => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    let out = out
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'");
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_pdf_bytes(bytes: &[u8]) -> bool {
+    let limit = bytes.len().min(1024);
+    bytes[..limit].windows(5).any(|w| w == b"%PDF-")
+}
+
+fn is_table_format(format: &str) -> bool {
+    matches!(format, "xlsx" | "xlsm" | "xls" | "csv" | "tsv")
+}
+
+fn url_host(raw: &str) -> String {
+    Url::parse(raw.trim())
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn match_office_entry<'a>(name: &[u8], ext: &str) -> Option<&'a str> {
+    if name.eq_ignore_ascii_case(b"xl/workbook.xml") || name.eq_ignore_ascii_case(b"xl/workbook.bin") {
+        Some(if ext == "xlsm" { "xlsm" } else { "xlsx" })
+    } else if name.eq_ignore_ascii_case(b"word/document.xml") {
+        Some("docx")
+    } else if name.eq_ignore_ascii_case(b"ppt/presentation.xml") {
+        Some("pptx")
+    } else {
+        None
+    }
+}
+
+fn zip_office_kind<'a>(bytes: &[u8], ext: &str) -> &'a str {
+    let mut i = 0usize;
+    while i + 30 <= bytes.len() {
+        if &bytes[i..i + 4] == b"PK\x03\x04" {
+            let name_len = u16::from_le_bytes([bytes[i + 26], bytes[i + 27]]) as usize;
+            let extra_len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
+            let comp_size = u32::from_le_bytes([bytes[i + 18], bytes[i + 19], bytes[i + 20], bytes[i + 21]]) as usize;
+            let name_end = i.saturating_add(30).saturating_add(name_len);
+            if name_end <= bytes.len() {
+                if let Some(found) = match_office_entry(&bytes[i + 30..name_end], ext) {
+                    return found;
+                }
+                let next = name_end.saturating_add(extra_len).saturating_add(comp_size);
+                if comp_size > 0 && next > i && next <= bytes.len() {
+                    i = next;
+                    continue;
+                }
+            }
+        } else if i + 46 <= bytes.len() && &bytes[i..i + 4] == b"PK\x01\x02" {
+            let name_len = u16::from_le_bytes([bytes[i + 28], bytes[i + 29]]) as usize;
+            let extra_len = u16::from_le_bytes([bytes[i + 30], bytes[i + 31]]) as usize;
+            let comment_len = u16::from_le_bytes([bytes[i + 32], bytes[i + 33]]) as usize;
+            let name_end = i.saturating_add(46).saturating_add(name_len);
+            if name_end <= bytes.len() {
+                if let Some(found) = match_office_entry(&bytes[i + 46..name_end], ext) {
+                    return found;
+                }
+                let next = name_end.saturating_add(extra_len).saturating_add(comment_len);
+                if next > i && next <= bytes.len() {
+                    i = next;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    "zip"
+}
+
+/// Lightweight first-page PDF stream sniffer using `flate2` to detect Peer Review files
+/// even when the publisher's link text/filename is generic (e.g. `mmc1.pdf`, `Supplementary File 1`).
+fn sniff_pdf_peer_review(bytes: &[u8]) -> bool {
+    const PEER_MARKERS: [&str; 10] = [
+        "peer review file",
+        "transparent peer review",
+        "open peer review",
+        "peer review report",
+        "reviewer #1",
+        "reviewer 1",
+        "decision letter",
+        "author rebuttal",
+        "author response",
+        "referee report",
+    ];
+
+    let window = &bytes[..bytes.len().min(512 * 1024)];
+    let mut extracted = String::new();
+    let mut cursor = 0usize;
+    let mut streams_seen = 0usize;
+
+    while streams_seen < 16 && extracted.len() < 1800 {
+        let Some(rel) = find_subslice(&window[cursor..], b"stream") else { break };
+        let kw_pos = cursor + rel;
+        // Must not be `endstream`.
+        if kw_pos >= 3 && &window[kw_pos - 3..kw_pos] == b"end" {
+            cursor = kw_pos + 6;
+            continue;
+        }
+        let mut data_start = kw_pos + 6;
+        if window.get(data_start) == Some(&b'\r') {
+            data_start += 1;
+        }
+        if window.get(data_start) == Some(&b'\n') {
+            data_start += 1;
+        } else {
+            cursor = kw_pos + 6;
+            continue;
+        }
+
+        let Some(end_rel) = find_subslice(&window[data_start..], b"endstream") else { break };
+        let data_end = data_start + end_rel;
+        cursor = data_end + 9;
+
+        let dict_start = kw_pos.saturating_sub(512);
+        let dict_head = String::from_utf8_lossy(&window[dict_start..kw_pos]).to_ascii_lowercase();
+        if dict_head.contains("/subtype/image")
+            || dict_head.contains("/subtype /image")
+            || dict_head.contains("/subtype/xml")
+            || dict_head.contains("/subtype /xml")
+            || dict_head.contains("/length1")
+        {
+            continue;
+        }
+
+        streams_seen += 1;
+        let raw_stream = trim_stream_trailing_eol(&window[data_start..data_end]);
+        if raw_stream.is_empty() {
+            continue;
+        }
+
+        let decoded: Option<Vec<u8>> = if dict_head.contains("flatedecode") {
+            let mut buf = Vec::new();
+            if ZlibDecoder::new(raw_stream).take(256 * 1024).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+                Some(buf)
+            } else {
+                buf.clear();
+                DeflateDecoder::new(raw_stream)
+                    .take(256 * 1024)
+                    .read_to_end(&mut buf)
+                    .ok()
+                    .filter(|_| !buf.is_empty())
+                    .map(|_| buf)
+            }
+        } else {
+            Some(raw_stream.to_vec())
+        };
+
+        if let Some(content) = decoded
+            && (find_subslice(&content, b"Tj").is_some() || find_subslice(&content, b"TJ").is_some())
+        {
+            extract_pdf_stream_text(&content, &mut extracted, 1800);
+        }
+    }
+
+    extracted
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .take(12)
+        .any(|line| {
+            let norm = line.split_whitespace().collect::<Vec<_>>().join(" ").to_ascii_lowercase();
+            PEER_MARKERS.iter().any(|m| norm.contains(m))
+        })
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn trim_stream_trailing_eol(mut s: &[u8]) -> &[u8] {
+    if s.ends_with(b"\n") {
+        s = &s[..s.len() - 1];
+    }
+    if s.ends_with(b"\r") {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+fn extract_pdf_stream_text(stream: &[u8], out: &mut String, max_len: usize) {
+    let mut i = 0usize;
+    let mut in_array = false;
+    while i < stream.len() && out.len() < max_len {
+        match stream[i] {
+            b'[' => {
+                in_array = true;
+                i += 1;
+            }
+            b']' => {
+                in_array = false;
+                i += 1;
+            }
+            b'(' => {
+                i += 1;
+                let mut depth = 1usize;
+                while i < stream.len() && depth > 0 && out.len() < max_len {
+                    match stream[i] {
+                        b'\\' if i + 1 < stream.len() => {
+                            i += 1;
+                            match stream[i] {
+                                b'n' => out.push('\n'),
+                                b'r' => out.push('\r'),
+                                b't' => out.push('\t'),
+                                b'0'..=b'7' => {
+                                    let mut val = (stream[i] - b'0') as u32;
+                                    for _ in 0..2 {
+                                        if i + 1 < stream.len() && (b'0'..=b'7').contains(&stream[i + 1]) {
+                                            i += 1;
+                                            val = val * 8 + (stream[i] - b'0') as u32;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if let Some(ch) = char::from_u32(val) {
+                                        out.push(ch);
+                                    }
+                                }
+                                other => out.push(other as char),
+                            }
+                            i += 1;
+                        }
+                        b'(' => {
+                            depth += 1;
+                            out.push('(');
+                            i += 1;
+                        }
+                        b')' => {
+                            depth -= 1;
+                            if depth > 0 {
+                                out.push(')');
+                            }
+                            i += 1;
+                        }
+                        b => {
+                            out.push(b as char);
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            b'<' if stream.get(i + 1) != Some(&b'<') => {
+                i += 1;
+                let start = i;
+                while i < stream.len() && stream[i] != b'>' {
+                    i += 1;
+                }
+                decode_pdf_hex_string(&stream[start..i], out);
+                if i < stream.len() {
+                    i += 1;
+                }
+            }
+            b'-' | b'0'..=b'9' if in_array => {
+                let start = i;
+                i += 1;
+                while i < stream.len() && (stream[i].is_ascii_digit() || stream[i] == b'.') {
+                    i += 1;
+                }
+                if let Ok(num_str) = std::str::from_utf8(&stream[start..i])
+                    && let Ok(kern) = num_str.parse::<f32>()
+                    && kern < -100.0
+                    && !out.ends_with(' ')
+                {
+                    out.push(' ');
+                }
+            }
+            b'T' => {
+                let next = stream.get(i + 1).copied();
+                if matches!(next, Some(b'*' | b'd' | b'D')) {
+                    out.push('\n');
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b'E' if stream.get(i + 1) == Some(&b'T') => {
+                out.push('\n');
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+fn decode_pdf_hex_string(hex: &[u8], out: &mut String) {
+    let nibbles: Vec<u8> = hex
+        .iter()
+        .filter_map(|b| match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        })
+        .collect();
+    let mut raw = Vec::with_capacity(nibbles.len().div_ceil(2));
+    for pair in nibbles.chunks(2) {
+        let hi = pair[0];
+        let lo = *pair.get(1).unwrap_or(&0);
+        raw.push((hi << 4) | lo);
+    }
+    if raw.starts_with(&[0xFE, 0xFF]) {
+        for pair in raw[2..].chunks_exact(2) {
+            let code = u16::from_be_bytes([pair[0], pair[1]]);
+            if let Some(ch) = char::from_u32(u32::from(code)) {
+                out.push(ch);
+            }
+        }
+    } else {
+        for &b in &raw {
+            if b.is_ascii_graphic() || b == b' ' {
+                out.push(b as char);
+            }
+        }
+    }
 }
 
 fn is_html_bytes(bytes: &[u8]) -> bool {
@@ -627,7 +1748,16 @@ fn is_html_bytes(bytes: &[u8]) -> bool {
 }
 
 fn sanitize_name(raw: &str) -> String {
-    let s: String = raw.chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    let s: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
     s.trim().trim_end_matches('.').trim().to_string()
 }
 
@@ -654,21 +1784,33 @@ fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) ->
     let candidate = if !given_name.trim().is_empty() { sanitize_name(given_name) } else { fallback_from_url() };
     let (raw_stem, ext) = split_ext(&candidate);
 
-    let format = if openaccess::is_pdf(bytes) {
+    let format = if is_pdf_bytes(bytes) {
         "pdf".to_string()
     } else if expect_pdf || ext == "pdf" {
-        let hint = html_title_or_snippet(bytes);
-        return Err(format!("拿到的不是 PDF（{}）", if hint.is_empty() { "多半是阅读器外壳页、登录页或验证页".into() } else { format!("返回内容：{hint}") }));
+        let detail = if bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+            || bytes.starts_with(b"\xff\xd8\xff")
+            || bytes.starts_with(b"GIF87a")
+            || bytes.starts_with(b"GIF89a")
+            || (bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP")
+        {
+            "返回的是图片而非 PDF（多半误抓了页面追踪像素或图标）".to_string()
+        } else {
+            let hint = html_title_or_snippet(bytes);
+            if hint.is_empty() {
+                "多半是阅读器外壳页、登录页或验证页".into()
+            } else {
+                format!("返回内容：{hint}")
+            }
+        };
+        return Err(format!("拿到的不是 PDF（{detail}）"));
     } else if is_html_bytes(bytes) {
         let hint = html_title_or_snippet(bytes);
-        return Err(format!("拿到的不是文件而是 HTML 网页（{}）", if hint.is_empty() { "可能需要登录或二次点击下载".into() } else { format!("页面标题/片段：{hint}") }));
+        return Err(format!(
+            "拿到的不是文件而是 HTML 网页（{}）",
+            if hint.is_empty() { "可能需要登录或二次点击下载".into() } else { format!("页面标题/片段：{hint}") }
+        ));
     } else if bytes.starts_with(b"PK\x03\x04") {
-        match docx::Zip::read(bytes) {
-            Ok(z) if z.has("xl/workbook.xml") => if ext == "xlsm" { "xlsm" } else { "xlsx" }.into(),
-            Ok(z) if z.has("word/document.xml") => "docx".into(),
-            Ok(z) if z.has("ppt/presentation.xml") => "pptx".into(),
-            _ => "zip".into(),
-        }
+        zip_office_kind(bytes, &ext).into()
     } else if matches!(ext.as_str(), "xlsx" | "xlsm" | "docx" | "pptx" | "zip") {
         return Err("拿到的不是有效的 Office / 压缩文件（多半是报错页或权限拦截）".into());
     } else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -689,10 +1831,13 @@ fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) ->
         "bin".into()
     };
 
-    let generic = matches!(raw_stem.to_ascii_lowercase().as_str(), "" | "download" | "file" | "content" | "pdf" | "pdfft" | "epdf" | "attachment");
+    let generic = matches!(
+        raw_stem.to_ascii_lowercase().as_str(),
+        "" | "download" | "file" | "content" | "pdf" | "pdfft" | "epdf" | "attachment"
+    );
     let stem = if generic {
-        let host = webpage::host(url);
-        if host.is_empty() { "attachment".into() } else { sanitize_name(host) }
+        let host = url_host(url);
+        if host.is_empty() { "attachment".into() } else { sanitize_name(&host) }
     } else {
         raw_stem.to_string()
     };
@@ -701,15 +1846,18 @@ fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) ->
 
 fn source_label(file_url: &str, page_url: &str) -> String {
     let target = if !page_url.trim().is_empty() { page_url } else { file_url };
-    let h = webpage::host(target).to_ascii_lowercase();
+    let h = url_host(target).to_ascii_lowercase();
     let fl = file_url.to_ascii_lowercase();
-    if h.ends_with("nature.com") || (h.ends_with("springer.com") && (fl.contains("10.1038") || fl.contains("/41586_") || fl.contains("/41467_") || fl.contains("/41591_"))) {
+    if h.ends_with("nature.com")
+        || (h.ends_with("springer.com") && (fl.contains("10.1038") || fl.contains("/41586_") || fl.contains("/41467_") || fl.contains("/41591_")))
+    {
         "Nature".into()
     } else if h.ends_with("biomedcentral.com") {
         "BMC".into()
     } else if h.ends_with("springer.com") || h.ends_with("springernature.com") {
         "Springer".into()
     } else if h.ends_with("sciencedirect.com")
+        || h.ends_with("sciencedirectassets.com")
         || h.ends_with("els-cdn.com")
         || h.ends_with("cell.com")
         || h.ends_with("gastrojournal.org")
@@ -724,8 +1872,10 @@ fn source_label(file_url: &str, page_url: &str) -> String {
         "Wiley".into()
     } else if h.ends_with("acs.org") {
         "ACS".into()
-    } else if h.ends_with("oup.com") {
+    } else if h.ends_with("oup.com") || h.ends_with("silverchair-cdn.com") || (h.ends_with("silverchair.com") && fl.contains("/oup/")) {
         "Oxford".into()
+    } else if h.ends_with("silverchair.com") {
+        "Silverchair".into()
     } else if h.ends_with("ncbi.nlm.nih.gov") {
         "PMC".into()
     } else if h.ends_with("ebi.ac.uk") || h.ends_with("europepmc.org") {
@@ -745,29 +1895,36 @@ fn source_label(file_url: &str, page_url: &str) -> String {
     } else if h.ends_with("arxiv.org") {
         "arXiv".into()
     } else {
-        webpage::host(target).to_string()
+        url_host(target)
     }
 }
 
-fn infer_note(item: &IncomingFile, save_name: &str, format: &str, source: &str, pages: Option<&[String]>) -> String {
+fn infer_note(item: &IncomingFile, save_name: &str, format: &str, source: &str, page_peer: bool) -> String {
     let hay = format!("{} {} {} {}", item.role_hint, item.link_text, item.url, save_name).to_ascii_lowercase();
-    let page_peer = pages.and_then(|p| p.iter().find(|s| !s.trim().is_empty())).is_some_and(|first| {
-        first.lines().filter(|l| !l.trim().is_empty()).take(8).any(|l| {
-            let low = l.trim().to_ascii_lowercase();
-            ["peer review file", "transparent peer review", "open peer review", "peer review report", "reviewer #1", "reviewer 1", "decision letter", "author rebuttal", "author response", "referee report"]
-                .iter()
-                .any(|m| low.contains(m))
-        })
-    });
     let is_peer = item.role_hint == "peer_review"
         || page_peer
-        || ["peer_review", "peer-review", "peerreview", "review file", "review_file", "reviewer", "decision letter", "decision_letter", "rebuttal", "author response", "author_response", "referee", "同行评议", "审稿"]
-            .iter()
-            .any(|k| hay.contains(k));
+        || [
+            "peer_review",
+            "peer-review",
+            "peerreview",
+            "review file",
+            "review_file",
+            "reviewer",
+            "decision letter",
+            "decision_letter",
+            "rebuttal",
+            "author response",
+            "author_response",
+            "referee",
+            "同行评议",
+            "审稿",
+        ]
+        .iter()
+        .any(|k| hay.contains(k));
 
     let role = if is_peer {
         "同行评议"
-    } else if table::is_table(format) {
+    } else if is_table_format(format) {
         "补充表格"
     } else {
         "补充材料"
@@ -777,12 +1934,58 @@ fn infer_note(item: &IncomingFile, save_name: &str, format: &str, source: &str, 
     if !source.is_empty() {
         parts.push(source.to_string());
     }
-    let label = item.link_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let raw_label = item.link_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let raw_label = raw_label.strip_suffix(" (本地)").unwrap_or(&raw_label);
+    let label = strip_paired_brackets(raw_label);
     let stem = split_ext(save_name).0;
-    if !label.is_empty() && label.chars().count() <= 60 && !label.eq_ignore_ascii_case(save_name) && !label.eq_ignore_ascii_case(stem) && !matches!(label.to_ascii_lowercase().as_str(), "download" | "pdf" | "download pdf") {
-        parts.push(label);
+    let low_label = label.to_ascii_lowercase();
+    let generic_label = low_label.starts_with("download ")
+        || matches!(
+            low_label.as_str(),
+            "download"
+                | "pdf"
+                | "docx"
+                | "xlsx"
+                | "zip"
+                | "正文 pdf"
+                | "supplementary data"
+                | "supplementary material"
+                | "supplementary materials"
+                | "supporting information"
+                | "supplemental data"
+                | "supplemental material"
+                | "supplemental information"
+                | "online supplementary material"
+                | "background and aims"
+                | "abstract"
+        );
+    let (label_stem, label_ext) = split_ext(label);
+    let redundant_filename = !label.contains(' ')
+        && !label_ext.is_empty()
+        && !label_stem.is_empty()
+        && stem.to_ascii_lowercase().starts_with(&label_stem.to_ascii_lowercase());
+    if !label.is_empty()
+        && label.chars().count() <= 60
+        && !generic_label
+        && !redundant_filename
+        && !label.eq_ignore_ascii_case(save_name)
+        && !label.eq_ignore_ascii_case(stem)
+    {
+        parts.push(label.to_string());
     }
     truncate_chars(&parts.join(" · "), NOTE_MAX_CHARS)
+}
+
+fn strip_paired_brackets(s: &str) -> &str {
+    let mut cur = s.trim();
+    while let Some(inner) = cur
+        .strip_prefix('[')
+        .and_then(|r| r.strip_suffix(']'))
+        .or_else(|| cur.strip_prefix('(').and_then(|r| r.strip_suffix(')')))
+    {
+        cur = inner.trim();
+    }
+    cur
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -829,7 +2032,7 @@ fn html_title_or_snippet(bytes: &[u8]) -> String {
     {
         let after = &sample[start + gt + 1..];
         if let Some(end) = after.to_ascii_lowercase().find("</title>") {
-            let t = strip_markup(&after[..end]).split_whitespace().collect::<Vec<_>>().join(" ");
+            let t = strip_markup(&after[..end]);
             if !t.is_empty() {
                 return truncate_chars(&t, 80);
             }
@@ -843,6 +2046,29 @@ fn html_title_or_snippet(bytes: &[u8]) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     truncate_chars(&clean, 80)
+}
+
+/// Format current UTC timestamp as ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`) using Howard Hinnant's civil-from-days formula.
+fn now_iso() -> String {
+    let secs = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
 fn logs_dir() -> PathBuf {
@@ -894,7 +2120,7 @@ fn append_log_record(json_entry: &Value, text_block: &str) {
 }
 
 fn log_client_event(entry: &Value) {
-    let ts = wisp_core::time::now_iso();
+    let ts = now_iso();
     let event = entry["event"].as_str().unwrap_or("client_log");
     let page_url = entry["pageUrl"].as_str().unwrap_or("");
     let title = entry["paperTitle"].as_str().unwrap_or("");
@@ -904,7 +2130,9 @@ fn log_client_event(entry: &Value) {
     }
 
     let mut text = format!("============================================================\n[{ts}] [{event}] {title}\n页面: {page_url}\n");
-    if let Some(note) = entry["summary"].as_str() && !note.is_empty() {
+    if let Some(note) = entry["summary"].as_str()
+        && !note.is_empty()
+    {
         text.push_str(&format!("摘要: {note}\n"));
     }
     if let Some(traces) = entry["clientTraces"].as_array() {
@@ -954,6 +2182,11 @@ fn format_client_trace_line(t: &Value) -> String {
     if !final_url.is_empty() && final_url != url {
         s.push_str(&format!("    最终: {final_url}\n"));
     }
+    if let Some(wf) = t["windowFetchError"].as_str()
+        && !wf.is_empty()
+    {
+        s.push_str(&format!("    页内 fetch 回退: {wf}\n"));
+    }
     if !err.is_empty() {
         s.push_str(&format!("    错误: {err}\n"));
     }
@@ -964,7 +2197,7 @@ fn format_client_trace_line(t: &Value) -> String {
 }
 
 fn log_ingest_run(req: &IngestRequest, result: &Value) {
-    let ts = wisp_core::time::now_iso();
+    let ts = now_iso();
     let traces: Vec<Value> = if !req.client_traces.is_empty() {
         req.client_traces.clone()
     } else {
@@ -1073,20 +2306,58 @@ fn render_logs_html() -> String {
                 "<div class='card'><div class='head'><div><b>{title}</b> <span class='tag'>{ev}</span></div><div class='meta'>{ts}</div></div>"
             ));
             if !page_url.is_empty() {
-                cards.push_str(&format!("<div class='sub'>页面：<a href='{page_url}' target='_blank'>{page_url}</a>{}</div>", if lib.is_empty() { String::new() } else { format!(" · 目标库：<b>{lib}</b> · 新增 {saved_n} / 跳过 {skip_n} / 异常 {fail_n}") }));
+                cards.push_str(&format!(
+                    "<div class='sub'>页面：<a href='{page_url}' target='_blank'>{page_url}</a>{}</div>",
+                    if lib.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" · 目标库：<b>{lib}</b> · 新增 {saved_n} / 跳过 {skip_n} / 异常 {fail_n}")
+                    }
+                ));
             }
-            if let Some(traces) = e["clientTraces"].as_array() && !traces.is_empty() {
-                cards.push_str("<div class='sec'>浏览器拉取明细：</div><table><tr><th>状态</th><th>名称</th><th>HTTP / 通道</th><th>类型 / 大小 / 耗时</th><th>URL 与诊断详情</th></tr>");
+            if let Some(traces) = e["clientTraces"].as_array()
+                && !traces.is_empty()
+            {
+                cards.push_str(
+                    "<div class='sec'>浏览器拉取明细：</div><table><tr><th>状态</th><th>名称</th><th>HTTP / 通道</th><th>类型 / 大小 / 耗时</th><th>URL 与诊断详情</th></tr>",
+                );
                 for t in traces {
                     let ok = t["ok"].as_bool() == Some(true);
                     let st = t["httpStatus"].as_i64().unwrap_or(0);
                     let retries = t["retries"].as_u64().unwrap_or(0);
                     let detail = format!(
-                        "<div><code>{}</code></div>{}{}{}",
+                        "<div><code>{}</code></div>{}{}{}{}",
                         escape_html(t["requestedUrl"].as_str().unwrap_or("")),
-                        if let Some(fu) = t["finalUrl"].as_str() && !fu.is_empty() && Some(fu) != t["requestedUrl"].as_str() { format!("<div class='muted'>↳ 跳转：<code>{}</code></div>", escape_html(fu)) } else { String::new() },
-                        if let Some(err) = t["error"].as_str() && !err.is_empty() { format!("<div class='err'>错误：{}</div>", escape_html(err)) } else { String::new() },
-                        if let Some(hp) = t["headPreview"].as_str() && !hp.is_empty() && !ok { format!("<div class='muted'>响应头/首部：<code>{}</code></div>", escape_html(hp)) } else { String::new() },
+                        if let Some(fu) = t["finalUrl"].as_str()
+                            && !fu.is_empty()
+                            && Some(fu) != t["requestedUrl"].as_str()
+                        {
+                            format!("<div class='muted'>↳ 跳转：<code>{}</code></div>", escape_html(fu))
+                        } else {
+                            String::new()
+                        },
+                        if let Some(wf) = t["windowFetchError"].as_str()
+                            && !wf.is_empty()
+                        {
+                            format!("<div class='muted'>页内 fetch 回退：<code>{}</code></div>", escape_html(wf))
+                        } else {
+                            String::new()
+                        },
+                        if let Some(err) = t["error"].as_str()
+                            && !err.is_empty()
+                        {
+                            format!("<div class='err'>错误：{}</div>", escape_html(err))
+                        } else {
+                            String::new()
+                        },
+                        if let Some(hp) = t["headPreview"].as_str()
+                            && !hp.is_empty()
+                            && !ok
+                        {
+                            format!("<div class='muted'>响应头/首部：<code>{}</code></div>", escape_html(hp))
+                        } else {
+                            String::new()
+                        },
                     );
                     cards.push_str(&format!(
                         "<tr><td><span class='pill {}'>{}</span></td><td>{}</td><td>HTTP {st}<br><span class='muted'>{}</span>{}</td><td>{}<br><span class='muted'>{} B · {} ms</span></td><td>{detail}</td></tr>",
@@ -1102,7 +2373,9 @@ fn render_logs_html() -> String {
                 }
                 cards.push_str("</table>");
             }
-            if let Some(failed) = e["failed"].as_array() && !failed.is_empty() {
+            if let Some(failed) = e["failed"].as_array()
+                && !failed.is_empty()
+            {
                 cards.push_str("<div class='sec'>后端文件校验失败：</div><ul>");
                 for f in failed {
                     cards.push_str(&format!(
@@ -1135,9 +2408,10 @@ fn render_logs_html() -> String {
         .err{{color:#b91c1c;margin-top:3px;}} .warn{{color:#b45309;}} .muted{{color:#78716c;font-size:11.5px;}}\
         details{{margin-top:8px;}} summary{{cursor:pointer;color:#57534e;font-size:12px;}} pre{{background:#1c1917;color:#e7e5e4;padding:10px;border-radius:6px;overflow-x:auto;font-size:11.5px;}}\
         .empty{{background:#fff;padding:28px;border-radius:10px;border:1px dashed #d6d3cd;color:#78716c;text-align:center;}}</style></head>\
-        <body><div class='top'><div><h2 style='margin:0 0 4px;'>Wisp Study Local Bridge · 抓取诊断日志</h2>\
+        <body><div class='top'><div><h2 style='margin:0 0 4px;'>Wisp Study Local Bridge v{} · 抓取诊断日志</h2>\
         <div class='path'>本地日志文件：<code>{}</code> &nbsp;|&nbsp; JSONL：<code>{}</code></div></div>\
         <a class='btn' href='/logs'>↻ 刷新日志</a></div><div class='wrap'>{cards}</div></body></html>",
+        env!("CARGO_PKG_VERSION"),
         escape_html(&dir.join("bridge.log").display().to_string()),
         escape_html(&jsonl_path.display().to_string()),
     )
@@ -1146,42 +2420,87 @@ fn render_logs_html() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::Compression;
+    use flate2::write::ZlibEncoder;
 
-    fn text_pdf(pages: &[&str]) -> Vec<u8> {
-        let mut objects: Vec<String> = vec![
-            "<< /Type /Catalog /Pages 2 0 R >>".into(),
-            String::new(),
-            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".into(),
-        ];
-        let mut kids = vec![];
-        for text in pages {
+    fn minimal_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for &(name, data) in entries {
+            let local_offset = out.len() as u32;
+            let name_b = name.as_bytes();
+            let name_len = name_b.len() as u16;
+            let size = data.len() as u32;
+
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&name_len.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(data);
+
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&size.to_le_bytes());
+            central.extend_from_slice(&name_len.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0u32.to_le_bytes());
+            central.extend_from_slice(&local_offset.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+        let cd_offset = out.len() as u32;
+        let cd_size = central.len() as u32;
+        let count = entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    fn text_pdf(pages: &[&str], flate_compress: bool) -> Vec<u8> {
+        let mut out = b"%PDF-1.4\n".to_vec();
+        for (idx, text) in pages.iter().enumerate() {
             let lines: Vec<String> = text
                 .lines()
                 .map(|line| format!("({}) Tj T*", line.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")))
                 .collect();
-            let content = format!("BT /F1 11 Tf 14 TL 72 720 Td {} ET", lines.join(" "));
-            let page = objects.len() + 1;
-            kids.push(format!("{page} 0 R"));
-            objects.push(format!(
-                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
-                page + 1
-            ));
-            objects.push(format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()));
+            let stream_body = format!("BT /F1 11 Tf 14 TL 72 720 Td {} ET", lines.join(" "));
+            let (dict_extra, payload) = if flate_compress {
+                let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+                enc.write_all(stream_body.as_bytes()).unwrap();
+                (" /Filter /FlateDecode", enc.finish().unwrap())
+            } else {
+                ("", stream_body.into_bytes())
+            };
+            out.extend_from_slice(format!("{} 0 obj\n<< /Length {}{dict_extra} >>\nstream\n", idx + 1, payload.len()).as_bytes());
+            out.extend_from_slice(&payload);
+            out.extend_from_slice(b"\nendstream\nendobj\n");
         }
-        objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len());
-        let mut out = String::from("%PDF-1.4\n");
-        let mut offsets = vec![];
-        for (n, object) in objects.iter().enumerate() {
-            offsets.push(out.len());
-            out.push_str(&format!("{} 0 obj\n{object}\nendobj\n", n + 1));
-        }
-        let xref = out.len();
-        out.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
-        for offset in offsets {
-            out.push_str(&format!("{offset:010} 00000 n \n"));
-        }
-        out.push_str(&format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1));
-        out.into_bytes()
+        out.extend_from_slice(b"%%EOF\n");
+        out
     }
 
     fn encode_b64(bytes: &[u8]) -> String {
@@ -1200,115 +2519,337 @@ mod tests {
     }
 
     #[test]
-    fn base64_and_file_inspection_work() {
+    fn base64_zip_and_file_inspection_work() {
         let raw = b"%PDF-1.7\nhello world!";
         let b64 = encode_b64(raw);
         assert_eq!(decode_base64(&b64).unwrap(), raw);
 
-        assert_eq!(inspect_bytes("https://www.gastrojournal.org/article/S0016/pdfft", "", raw, true).unwrap(), ("www.gastrojournal.org.pdf".into(), "pdf".into()));
+        assert_eq!(
+            inspect_bytes("https://www.gastrojournal.org/article/S0016/pdfft", "", raw, true).unwrap(),
+            ("www.gastrojournal.org.pdf".into(), "pdf".into())
+        );
         let html = b"<!DOCTYPE html><html><head><title>Cloudflare</title></head></html>";
         assert!(inspect_bytes("https://www.gastrojournal.org/article/S0016/pdfft", "main.pdf", html, true).is_err());
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        let png_err = inspect_bytes("https://sdfestaticassets.sciencedirectassets.com/1px.png", "1px.png", png, true).unwrap_err();
+        assert!(png_err.contains("图片而非 PDF"), "{png_err}");
 
-        let mut z = docx::Zip::default();
-        z.set("xl/workbook.xml", b"<workbook/>");
-        let xlsx = z.write();
-        assert_eq!(inspect_bytes("https://ars.els-cdn.com/content/image/1-s2.0-mmc2.xlsx", "mmc2.xlsx", &xlsx, false).unwrap(), ("mmc2.xlsx".into(), "xlsx".into()));
+        let xlsx = minimal_zip(&[("xl/workbook.xml", b"<workbook/>")]);
+        assert_eq!(
+            inspect_bytes("https://ars.els-cdn.com/content/image/1-s2.0-mmc2.xlsx", "mmc2.xlsx", &xlsx, false).unwrap(),
+            ("mmc2.xlsx".into(), "xlsx".into())
+        );
+        let docx = minimal_zip(&[("word/document.xml", b"<w:document/>")]);
+        assert_eq!(inspect_bytes("https://oup.silverchair-cdn.com/supp.docx", "supp.docx", &docx, false).unwrap(), ("supp.docx".into(), "docx".into()));
     }
 
     #[test]
-    fn note_inference_marks_peer_review_and_tables() {
-        let peer_item = IncomingFile {
-            url: "https://static-content.springer.com/esm/41586_2025_MOESM2_ESM.pdf".into(),
-            link_text: "Transparent Peer Review File".into(),
+    fn flate_and_plain_pdf_peer_review_sniffing_and_notes_work() {
+        let plain_peer = text_pdf(&["Peer Review File\nReviewer #1:\nPlease clarify gating."], false);
+        assert!(sniff_pdf_peer_review(&plain_peer));
+
+        let flate_peer = text_pdf(&["Transparent Peer Review\nAuthor Response to Referees"], true);
+        assert!(sniff_pdf_peer_review(&flate_peer));
+
+        // Kerned TJ array inside FlateDecode stream
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"BT [(Reviewer)-250(#1:)-220(Major)-200(comments)] TJ ET").unwrap();
+        let compressed = enc.finish().unwrap();
+        let mut tj_pdf = format!("%PDF-1.5\n1 0 obj\n<< /Length {} /Filter /FlateDecode >>\nstream\n", compressed.len()).into_bytes();
+        tj_pdf.extend_from_slice(&compressed);
+        tj_pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF");
+        assert!(sniff_pdf_peer_review(&tj_pdf));
+
+        let normal_supp = text_pdf(&["Supplementary Methods\nSingle-cell RNA sequencing library preparation"], true);
+        assert!(!sniff_pdf_peer_review(&normal_supp));
+
+        let generic_mmc = IncomingFile {
+            url: "https://ars.els-cdn.com/content/image/1-s2.0-mmc1.pdf".into(),
+            link_text: "Supplementary Data 1".into(),
             ..Default::default()
         };
-        assert_eq!(infer_note(&peer_item, "41586_2025_MOESM2_ESM.pdf", "pdf", "Nature", None), "同行评议 · Nature · Transparent Peer Review File");
+        assert_eq!(
+            infer_note(&generic_mmc, "1-s2.0-mmc1.pdf", "pdf", "Elsevier", sniff_pdf_peer_review(&flate_peer)),
+            "同行评议 · Elsevier · Supplementary Data 1"
+        );
 
         let table_item = IncomingFile {
             url: "https://ars.els-cdn.com/content/image/mmc2.xlsx".into(),
             link_text: "Table S1. Differentially expressed genes".into(),
             ..Default::default()
         };
-        assert_eq!(infer_note(&table_item, "mmc2.xlsx", "xlsx", "Elsevier", None), "补充表格 · Elsevier · Table S1. Differentially expressed genes");
+        assert_eq!(
+            infer_note(&table_item, "mmc2.xlsx", "xlsx", "Elsevier", false),
+            "补充表格 · Elsevier · Table S1. Differentially expressed genes"
+        );
+    }
+
+    /// Compile a tiny standalone native binary implementing Wisp Study's `wisp mcp` contract v1
+    /// so we exercise real OS child spawning, `cli.json` discovery, contract checks, reconnect, and idle reaper.
+    fn build_mock_wisp_binary(dir: &Path) -> PathBuf {
+        let src_path = dir.join("mock_wisp.rs");
+        let bin_path = dir.join(format!("wisp{}", std::env::consts::EXE_SUFFIX));
+        let mock_src = r#"
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, Write};
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mode = env::var("MOCK_WISP_CONTRACT").unwrap_or_else(|_| "1".to_string());
+    let state_file = env::var("MOCK_WISP_STATE").unwrap_or_default();
+    let die_once_marker = env::var("MOCK_WISP_DIE_ONCE").unwrap_or_default();
+
+    if args.first().map(String::as_str) == Some("version") {
+        println!("{{\"appVersion\":\"0.26.0\",\"contract\":1}}");
+        return;
+    }
+    if args.first().map(String::as_str) != Some("mcp") {
+        eprintln!("unknown command");
+        std::process::exit(1);
+    }
+
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let t = line.trim();
+        if t.is_empty() { continue; }
+        if t.contains("\"notifications/initialized\"") { continue; }
+
+        let id = extract_id(t);
+        if t.contains("\"method\":\"initialize\"") || t.contains("\"method\": \"initialize\"") {
+            let server_info = if mode == "none" {
+                "{\"name\":\"wisp-study\",\"version\":\"0.25.0\"}".to_string()
+            } else {
+                format!("{{\"name\":\"wisp-study\",\"version\":\"0.26.0\",\"contract\":{mode}}}")
+            };
+            writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{{\"tools\":{{}}}},\"serverInfo\":{server_info}}}}}").unwrap();
+            stdout.flush().unwrap();
+            continue;
+        }
+
+        // Optional simulated crash on first tool call to test auto-reconnect!
+        if !die_once_marker.is_empty() && fs::metadata(&die_once_marker).is_ok() {
+            let _ = fs::remove_file(&die_once_marker);
+            std::process::exit(1);
+        }
+
+        let resp_body = if t.contains("\"list_libraries\"") {
+            "{\"libraries\":[{\"id\":\"L-ibd\",\"name\":\"IBD 单细胞\",\"papers\":135},{\"id\":\"L-ph\",\"name\":\"肺动脉高压\",\"papers\":12}],\"openLibrary\":\"L-ibd\"}".to_string()
+        } else if t.contains("\"find_paper\"") {
+            if t.contains("10.9999/trash.1") {
+                "{\"paper\":{\"id\":\"P-trash\",\"title\":\"Trashed Paper\",\"doi\":\"10.9999/trash.1\",\"screening\":\"pending\",\"fulltext\":\"missing\",\"inInbox\":false,\"inTrash\":true},\"matchedBy\":\"doi\",\"files\":[]}".to_string()
+            } else if t.contains("10.1053/j.gastro.2025.01.001") {
+                let has_files = !state_file.is_empty() && fs::metadata(&state_file).is_ok();
+                if has_files {
+                    "{\"paper\":{\"id\":\"P-crohn\",\"title\":\"A Myeloid Lineage in Crohn Disease\",\"authors\":\"Li, Wei; Chen, Yu\",\"year\":2025,\"doi\":\"10.1053/j.gastro.2025.01.001\",\"screening\":\"pending\",\"fulltext\":\"stored\",\"inInbox\":true,\"inTrash\":false},\"matchedBy\":\"doi\",\"files\":[{\"id\":\"R-main\",\"kind\":\"fulltext\",\"title\":\"Li & Chen 2025.pdf\",\"format\":\"pdf\",\"note\":\"\",\"sizeBytes\":120}]}".to_string()
+                } else {
+                    "{\"paper\":{\"id\":\"P-crohn\",\"title\":\"A Myeloid Lineage in Crohn Disease\",\"authors\":\"Li, Wei; Chen, Yu\",\"year\":2025,\"doi\":\"10.1053/j.gastro.2025.01.001\",\"screening\":\"pending\",\"fulltext\":\"missing\",\"inInbox\":true,\"inTrash\":false},\"matchedBy\":\"doi\",\"files\":[]}".to_string()
+                }
+            } else {
+                "{\"paper\":null,\"files\":[]}".to_string()
+            }
+        } else if t.contains("\"add_paper\"") {
+            "{\"outcome\":\"added\",\"paper\":{\"id\":\"P-new\",\"title\":\"New Paper From Browser\",\"authors\":\"Zhang, San\",\"year\":2026,\"doi\":\"10.1038/s41586-026-00001-1\",\"screening\":\"pending\",\"fulltext\":\"linked\",\"inInbox\":false,\"inTrash\":false},\"metadata\":\"lookup\"}".to_string()
+        } else if t.contains("\"add_files\"") {
+            if !state_file.is_empty() {
+                let _ = fs::write(&state_file, t.as_bytes());
+            }
+            // Count occurrences of `"kind":` in `files` array and verify temp files actually exist on disk!
+            let paths = extract_field_values(t, "path");
+            let names = extract_field_values(t, "name");
+            let kinds = extract_field_values(t, "kind");
+            let notes = extract_field_values(t, "note");
+            let mut rows = Vec::new();
+            let mut added = 0usize;
+            let mut existing = 0usize;
+            let mut seen_bytes: Vec<Vec<u8>> = Vec::new();
+            for i in 0..paths.len() {
+                let p = &paths[i];
+                let bytes = match fs::read(p) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"isError\":true,\"content\":[{{\"type\":\"text\",\"text\":\"files 的第 {} 项：无法打开 {p}: {e}\"}}]}}}}" , i + 1).unwrap();
+                        stdout.flush().unwrap();
+                        continue;
+                    }
+                };
+                let dup = seen_bytes.iter().any(|prev| prev == &bytes);
+                if !dup { seen_bytes.push(bytes.clone()); added += 1; } else { existing += 1; }
+                let kind = kinds.get(i).cloned().unwrap_or_else(|| "supplement".into());
+                let name = names.get(i).cloned().unwrap_or_else(|| "file.pdf".into());
+                let note = if kind == "fulltext" { String::new() } else { notes.get(i.saturating_sub(if kinds.first().map(String::as_str) == Some("fulltext") { 1 } else { 0 })).cloned().unwrap_or_default() };
+                let ext = name.rsplit('.').next().unwrap_or("bin").to_ascii_lowercase();
+                let pages_part = if ext == "pdf" && !dup { ",\"pages\":2" } else { "" };
+                let status = if dup { "existing" } else { "added" };
+                rows.push(format!(
+                    "{{\"id\":\"R-{}\",\"kind\":\"{}\",\"title\":\"{}\",\"format\":\"{}\",\"note\":\"{}\",\"sizeBytes\":{},\"path\":\"{}\",\"status\":\"{}\"{pages_part}}}",
+                    i + 1, json_esc(&kind), json_esc(&name), json_esc(&ext), json_esc(&note), bytes.len(), json_esc(p), status
+                ));
+            }
+            format!("{{\"paperId\":\"P-crohn\",\"added\":{added},\"existing\":{existing},\"files\":[{}]}}", rows.join(","))
+        } else {
+            "{}".to_string()
+        };
+
+        let escaped = json_esc(&resp_body);
+        writeln!(stdout, "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{{\"isError\":false,\"structuredContent\":{resp_body},\"content\":[{{\"type\":\"text\",\"text\":\"{escaped}\"}}]}}}}" ).unwrap();
+        stdout.flush().unwrap();
+    }
+}
+
+fn extract_id(s: &str) -> String {
+    if let Some(pos) = s.find("\"id\":") {
+        let rest = s[pos + 5..].trim_start();
+        let end = rest.find([',', '}']).unwrap_or(rest.len());
+        return rest[..end].trim().to_string();
+    }
+    "1".to_string()
+}
+
+fn json_esc(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn extract_field_values(s: &str, key: &str) -> Vec<String> {
+    let pat = format!("\"{key}\":\"");
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(pos) = rest.find(&pat) {
+        rest = &rest[pos + pat.len()..];
+        let mut val = String::new();
+        let mut chars = rest.chars();
+        let mut consumed = 0usize;
+        while let Some(c) = chars.next() {
+            consumed += c.len_utf8();
+            if c == '\\' {
+                if let Some(nc) = chars.next() {
+                    consumed += nc.len_utf8();
+                    val.push(nc);
+                }
+            } else if c == '"' {
+                break;
+            } else {
+                val.push(c);
+            }
+        }
+        out.push(val);
+        rest = &rest[consumed..];
+    }
+    out
+}
+"#;
+        std::fs::write(&src_path, mock_src).unwrap();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let status = Command::new(rustc)
+            .arg("--edition=2021")
+            .arg(&src_path)
+            .arg("-o")
+            .arg(&bin_path)
+            .status()
+            .expect("failed to invoke rustc for mock wisp binary");
+        assert!(status.success(), "mock_wisp.rs failed to compile");
+        bin_path
     }
 
     #[test]
-    fn end_to_end_http_status_and_ingest_into_isolated_library() {
-        let temp_home = std::env::temp_dir().join(format!("wisp-bridge-e2e-{}", wisp_core::model::new_id("T")));
+    fn end_to_end_mcp_contract_discovery_ingest_reconnect_and_idle_release() {
+        let temp_home = std::env::temp_dir().join(format!("wisp-bridge-v040-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_home);
         std::fs::create_dir_all(&temp_home).unwrap();
-        // Point wisp_core at our isolated temporary home for this test.
-        unsafe { std::env::set_var("WISP_STUDY_HOME", &temp_home) };
 
-        let lib = libraries::create(&temp_home, "IBD 单细胞", "Crohn disease", "green").unwrap();
-        let related_id = {
-            let mut store = Store::open(&lib.dir).unwrap();
-            store
-                .add_paper(Paper {
-                    title: "A Myeloid Lineage Signifying Anti-tumor Necrosis Factor Resistance in Crohn's Disease".into(),
-                    authors: "Li, Wei; Chen, Yu".into(),
-                    year: Some(2025),
-                    doi: "10.1053/j.gastro.2025.01.001".into(),
-                    pmid: "39000001".into(),
-                    source: "PubMed".into(),
-                    ..Default::default()
-                })
-                .unwrap();
-            let mut related = store
-                .add_paper(Paper {
-                    title: "Background Epithelial Atlas in Ulcerative Colitis".into(),
-                    doi: "10.1053/j.gastro.2024.09.009".into(),
-                    ..Default::default()
-                })
-                .unwrap();
-            related.decide("excluded", "留作背景对照");
-            store.save_paper(&mut related).unwrap();
-            related.id
-        };
+        let wisp_bin = build_mock_wisp_binary(&temp_home);
+        let state_file = temp_home.join("ingested_state.json");
+        let die_once_file = temp_home.join("die_once.flag");
+
+        unsafe {
+            std::env::set_var("WISP_STUDY_HOME", &temp_home);
+            std::env::remove_var("WISP_BIN");
+            std::env::set_var("MOCK_WISP_STATE", &state_file);
+            std::env::set_var("MOCK_WISP_DIE_ONCE", &die_once_file);
+            std::env::set_var("MOCK_WISP_CONTRACT", "1");
+        }
+
+        // Write `cli.json` discovery file beside settings (including an unknown future field to test forward compatibility).
+        let cli_json_path = temp_home.join("cli.json");
+        std::fs::write(
+            &cli_json_path,
+            serde_json::to_vec_pretty(&json!({
+                "wisp": wisp_bin,
+                "appVersion": "0.26.0",
+                "contract": 1,
+                "futureExtraField": "ignored-safely"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let lock = Arc::new(Mutex::new(()));
-        let server_lock = lock.clone();
+        let mcp = Arc::new(McpPool::new(None, Duration::from_millis(240)));
+        McpPool::spawn_idle_reaper(&mcp);
+        let req_lock = Arc::new(Mutex::new(()));
+
+        let server_mcp = mcp.clone();
+        let server_lock = req_lock.clone();
         std::thread::spawn(move || {
-            for stream in listener.incoming().flatten().take(3) {
-                let _ = handle_connection(stream, &server_lock, true);
+            for stream in listener.incoming().flatten().take(6) {
+                let _ = handle_connection(stream, &server_lock, &server_mcp, true);
             }
         });
 
-        // 1. Request without X-Wisp-Bridge header is rejected with 403.
+        // 1. Request without X-Wisp-Bridge header -> 403 Forbidden.
         let mut s1 = TcpStream::connect(addr).unwrap();
         write!(s1, "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
         let mut resp1 = String::new();
         s1.read_to_string(&mut resp1).unwrap();
         assert!(resp1.starts_with("HTTP/1.1 403"), "{resp1}");
 
-        // 2. GET /status with X-Wisp-Bridge finds the existing Crohn's Disease paper by DOI.
+        // 2. GET /status discovers `wisp` via `cli.json`, selects `openLibrary` ("L-ibd"), and matches inbox paper (`inInbox: true`).
         let mut s2 = TcpStream::connect(addr).unwrap();
         write!(
             s2,
-            "GET /status?doi=10.1053%2Fj.gastro.2025.01.001 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nConnection: close\r\n\r\n"
+            "GET /status?doi=https%3A%2F%2Fdoi.org%2F10.1053%2Fj.gastro.2025.01.001 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
         let mut resp2 = String::new();
         s2.read_to_string(&mut resp2).unwrap();
         let body2: Value = serde_json::from_str(resp2.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(body2["ok"], true);
+        assert_eq!(body2["ok"], true, "{body2}");
+        assert_eq!(body2["contract"], 1);
+        assert_eq!(body2["defaultLibrary"], "L-ibd");
+        assert_eq!(body2["libraries"][0]["active"], true);
+        assert_eq!(body2["matched"]["id"], "P-crohn");
+        assert_eq!(body2["matched"]["inInbox"], true);
         assert_eq!(body2["matched"]["hasMainPdf"], false);
-        let paper_id = body2["matched"]["id"].as_str().unwrap().to_string();
+        assert!(mcp.has_active_session());
 
-        // 3. POST /ingest attaches main PDF + Peer Review PDF + XLSX table in one shot.
-        let main_pdf = text_pdf(&["A Myeloid Lineage\nAbstract\nSIRPa+ cells in Crohn disease.", "Results\nAnti-TNF resistance."]);
-        let peer_pdf = text_pdf(&["Peer Review File\nReviewer #1:\nPlease clarify gating strategy."]);
-        let mut z = docx::Zip::default();
-        z.set("xl/workbook.xml", b"<workbook/>");
-        let xlsx = z.write();
+        // 3. Simulate unexpected `wisp mcp` exit mid-session; next `/ingest` must transparently reconnect and succeed!
+        std::fs::write(&die_once_file, b"1").unwrap();
+
+        let main_pdf = text_pdf(&["A Myeloid Lineage\nAbstract\nCrohn disease."], true);
+        // Peer review PDF with generic filename (`mmc1.pdf`) detected via `flate2` stream sniffing!
+        let peer_pdf = text_pdf(&["Peer Review File\nReviewer #1:\nClarify methods."], true);
+        let xlsx = minimal_zip(&[("xl/workbook.xml", b"<workbook/>")]);
+        let fake_html = b"<!DOCTYPE html><html><head><title>Just a moment...</title></head></html>";
 
         let payload = json!({
-            "libraryId": lib.id,
-            "paperId": paper_id,
-            "lookupMetadata": false,
+            "libraryId": "L-ibd",
+            "paperId": "P-crohn",
+            "lookupMetadata": true,
             "paper": {
-                "title": "A Myeloid Lineage Signifying Anti-tumor Necrosis Factor Resistance in Crohn's Disease",
+                "title": "A Myeloid Lineage in Crohn Disease",
                 "doi": "10.1053/j.gastro.2025.01.001",
                 "url": "https://www.gastrojournal.org/article/S0016-5085(25)00001-1/fulltext"
             },
@@ -1323,8 +2864,7 @@ mod tests {
                     "url": "https://ars.els-cdn.com/content/image/mmc1.pdf",
                     "fileName": "mmc1.pdf",
                     "kind": "supplement",
-                    "roleHint": "peer_review",
-                    "linkText": "Peer Review Report",
+                    "linkText": "Supplementary Data 1",
                     "dataBase64": encode_b64(&peer_pdf)
                 },
                 {
@@ -1334,6 +2874,20 @@ mod tests {
                     "roleHint": "table",
                     "linkText": "Table S1",
                     "dataBase64": encode_b64(&xlsx)
+                },
+                {
+                    "url": "https://ars.els-cdn.com/content/image/mmc2.xlsx?sig=dup",
+                    "fileName": "mmc2.xlsx",
+                    "kind": "supplement",
+                    "roleHint": "table",
+                    "linkText": "Table S1",
+                    "dataBase64": encode_b64(&xlsx)
+                },
+                {
+                    "url": "https://www.gastrojournal.org/challenge.pdf",
+                    "fileName": "challenge.pdf",
+                    "kind": "supplement",
+                    "dataBase64": encode_b64(fake_html)
                 }
             ]
         });
@@ -1349,23 +2903,70 @@ mod tests {
         let mut resp3 = String::new();
         s3.read_to_string(&mut resp3).unwrap();
         let body3: Value = serde_json::from_str(resp3.split_once("\r\n\r\n").unwrap().1).unwrap();
-        assert_eq!(body3["ok"], true);
-        assert_eq!(body3["saved"].as_array().unwrap().len(), 3);
+        assert_eq!(body3["ok"], true, "{body3}");
+        assert_eq!(body3["saved"].as_array().unwrap().len(), 3, "{body3}");
+        assert_eq!(body3["skipped"].as_array().unwrap().len(), 1, "{body3}");
+        assert_eq!(body3["failed"].as_array().unwrap().len(), 1, "{body3}");
+        assert_eq!(body3["saved"][0]["fileName"], "Li & Chen 2025.pdf");
+        assert_eq!(body3["saved"][0]["pages"], 2);
+        let recorded_rpc = std::fs::read_to_string(&state_file).unwrap();
+        assert!(recorded_rpc.contains("同行评议 · Elsevier · Supplementary Data 1"), "{recorded_rpc}");
+        assert!(recorded_rpc.contains("\"source\":\"Elsevier\""), "{recorded_rpc}");
 
-        let store = Store::open(&lib.dir).unwrap();
-        let updated = store.get_paper(&paper_id).unwrap();
-        assert_eq!(updated.fulltext, "stored");
-        let files = store.paper_files(&paper_id).unwrap();
-        assert_eq!(files.len(), 3);
-        assert_eq!((files[0].kind.as_str(), files[1].kind.as_str(), files[2].kind.as_str()), ("fulltext", "supplement", "supplement"));
-        assert_eq!(files[1].note, "同行评议 · Elsevier · Peer Review Report");
-        assert_eq!(files[2].note, "补充表格 · Elsevier · Table S1");
-        assert_eq!(store.fulltext_pages(&files[0].id).unwrap().unwrap().unwrap().len(), 2);
-        assert_eq!(store.fulltext_pages(&files[1].id).unwrap().unwrap().unwrap().len(), 1);
-        // Pinning to released v0.24.0 preserves v0.24.0's 4-decision screening state (`excluded` = 相关) without silent main-branch migration.
-        assert_eq!(store.get_paper(&related_id).unwrap().screening, "excluded");
+        // 4. Trashed paper is rejected cleanly before writing files.
+        let trash_payload = serde_json::to_vec(&json!({
+            "libraryId": "L-ibd",
+            "paper": { "title": "Trashed Paper", "doi": "10.9999/trash.1" },
+            "files": []
+        }))
+        .unwrap();
+        let mut s4 = TcpStream::connect(addr).unwrap();
+        write!(
+            s4,
+            "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            trash_payload.len()
+        )
+        .unwrap();
+        s4.write_all(&trash_payload).unwrap();
+        let mut resp4 = String::new();
+        s4.read_to_string(&mut resp4).unwrap();
+        assert!(resp4.starts_with("HTTP/1.1 400"), "{resp4}");
+        assert!(resp4.contains("回收站"), "{resp4}");
 
-        unsafe { std::env::remove_var("WISP_STUDY_HOME") };
+        // 5. Idle reaper automatically closes `wisp mcp` subprocess after idle timeout so Windows upgrades are never locked!
+        std::thread::sleep(Duration::from_millis(420));
+        assert!(!mcp.has_active_session(), "expected idle reaper to close wisp mcp subprocess");
+
+        // 6. Unknown future contract version (`contract: 2`) is refused safely with HTTP 503 and clear message.
+        std::fs::write(
+            &cli_json_path,
+            serde_json::to_vec_pretty(&json!({
+                "wisp": wisp_bin,
+                "appVersion": "2.0.0",
+                "contract": 2
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut s5 = TcpStream::connect(addr).unwrap();
+        write!(
+            s5,
+            "GET /status HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp5 = String::new();
+        s5.read_to_string(&mut resp5).unwrap();
+        assert!(resp5.starts_with("HTTP/1.1 503"), "{resp5}");
+        let body5: Value = serde_json::from_str(resp5.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body5["ok"], false);
+        assert!(body5["error"].as_str().unwrap().contains("约定版本为 v2"), "{body5}");
+
+        unsafe {
+            std::env::remove_var("WISP_STUDY_HOME");
+            std::env::remove_var("MOCK_WISP_STATE");
+            std::env::remove_var("MOCK_WISP_DIE_ONCE");
+            std::env::remove_var("MOCK_WISP_CONTRACT");
+        }
         let _ = std::fs::remove_dir_all(&temp_home);
     }
 }

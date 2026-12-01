@@ -2,13 +2,14 @@
 // @name         Wisp Study 内网全文与附件助手
 // @namespace    https://github.com/jarxunlai/wisp-bridge
 // @homepageURL  https://github.com/jarxunlai/wisp-bridge
-// @version      0.3.2
+// @version      0.4.0
 // @description  在期刊页面复用浏览器已验证的内网会话，一键将正文 PDF、补充材料（Supplement / 副表）与同行评议（Peer Review）送入本地 Wisp Study 文献库
 // @author       Wisp Study Local Bridge
 // @match        *://*/*
 // @updateURL    http://127.0.0.1:19421/wisp-study-bridge.user.js
 // @downloadURL  http://127.0.0.1:19421/wisp-study-bridge.user.js
 // @grant        GM_xmlhttpRequest
+// @grant        GM_cookie
 // @grant        GM_registerMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -29,7 +30,11 @@
 // @connect      ncbi.nlm.nih.gov
 // @connect      nih.gov
 // @connect      oup.com
+// @connect      silverchair.com
 // @connect      silverchair-cdn.com
+// @connect      highwirepress.com
+// @connect      cloudfront.net
+// @connect      amazonaws.com
 // @connect      biorxiv.org
 // @connect      medrxiv.org
 // @connect      arxiv.org
@@ -63,9 +68,9 @@
 
   const SCHOLARLY_HOSTS = [
     'pubmed.ncbi.nlm.nih.gov', 'pmc.ncbi.nlm.nih.gov', 'ncbi.nlm.nih.gov',
-    'sciencedirect.com', 'gastrojournal.org', 'cmghjournal.org', 'cghjournal.org', 'cell.com', 'thelancet.com', 'els-cdn.com',
+    'sciencedirect.com', 'sciencedirectassets.com', 'gastrojournal.org', 'cmghjournal.org', 'cghjournal.org', 'cell.com', 'thelancet.com', 'els-cdn.com',
     'nature.com', 'springer.com', 'biomedcentral.com',
-    'wiley.com', 'acs.org', 'oup.com', 'frontiersin.org', 'mdpi.com', 'plos.org',
+    'wiley.com', 'acs.org', 'oup.com', 'silverchair.com', 'silverchair-cdn.com', 'frontiersin.org', 'mdpi.com', 'plos.org',
     'biorxiv.org', 'medrxiv.org', 'arxiv.org', 'elifesciences.org', 'embopress.org',
     'nejm.org', 'jamanetwork.com', 'bmj.com', 'science.org', 'pnas.org',
     'ahajournals.org', 'aacrjournals.org', 'ashpublications.org', 'tandfonline.com',
@@ -133,6 +138,42 @@
     }
   }
 
+  const RECENT_CTX_KEY = 'wisp_recent_paper_v1';
+  const GENERIC_STEM_WORDS = new Set(['article', 'articles', 'content', 'download', 'pdf', 'main', 'fulltext', 'full', 'supplement', 'supplementary', 'silverchair', 'watermark', 'sciencedirectassets', 'backfile']);
+
+  function saveRecentPaperCtx(meta, pdfUrls, selectedLibrary) {
+    if (!meta || document.contentType === 'application/pdf') return;
+    if (!meta.doi && (!meta.title || meta.title.length < 12)) return;
+    try {
+      const payload = {
+        ts: Date.now(),
+        meta,
+        pdfUrls: (pdfUrls || []).slice(0, 6),
+        selectedLibrary: selectedLibrary || ''
+      };
+      if (typeof GM_setValue === 'function') GM_setValue(RECENT_CTX_KEY, JSON.stringify(payload));
+    } catch {}
+  }
+
+  function tryInheritRecentPaperCtx(rawTitle) {
+    try {
+      if (typeof GM_getValue !== 'function') return null;
+      const raw = GM_getValue(RECENT_CTX_KEY, '');
+      if (!raw) return null;
+      const saved = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (!saved || !saved.meta || Date.now() - (saved.ts || 0) > 20 * 60 * 1000) return null;
+      const hay = `${saved.meta.doi || ''} ${saved.meta.pmid || ''} ${saved.meta.url || ''} ${(saved.pdfUrls || []).join(' ')}`.toLowerCase();
+      const tokens = `${location.pathname} ${rawTitle || ''}`
+        .split(/[^a-z0-9]+/i)
+        .map(s => s.trim().toLowerCase())
+        .filter(s => s.length >= 5 && !GENERIC_STEM_WORDS.has(s) && !/^\d{1,4}$/.test(s));
+      if (tokens.some(tok => hay.includes(tok))) {
+        return saved;
+      }
+    } catch {}
+    return null;
+  }
+
   function collectMetadata() {
     let doi = extractDoiFromText(metaContent(['citation_doi', 'prism.doi', 'bepress_citation_doi', 'dc.identifier.doi', 'dc.identifier']))
       || extractDoiFromText(location.href);
@@ -155,6 +196,13 @@
       title = decodeURIComponent(location.pathname.split('/').pop() || 'PDF Document').replace(/\.pdf$/i, '');
     }
 
+    if (document.contentType === 'application/pdf' && !doi) {
+      const inherited = tryInheritRecentPaperCtx(title);
+      if (inherited && inherited.meta) {
+        return { ...inherited.meta };
+      }
+    }
+
     const authors = metaAll(['citation_author', 'dc.creator']).join('; ');
     const journal = metaContent(['citation_journal_title', 'prism.publicationName', 'dc.source']);
     const dateRaw = metaContent(['citation_publication_date', 'citation_date', 'citation_online_date', 'prism.publicationDate', 'dc.date']);
@@ -169,12 +217,15 @@
     return { title, authors, journal, year, doi, pmid, url: location.href, abstractText };
   }
 
-  function findMainPdfUrl() {
-    if (document.contentType === 'application/pdf') return location.href;
+  function findMainPdfUrls() {
+    if (document.contentType === 'application/pdf') return [location.href];
     const metaPdf = metaContent(['citation_pdf_url', 'bepress_citation_pdf_url']);
-    if (metaPdf) return normalizeWileyPdf(metaPdf);
+    const normMeta = metaPdf ? normalizeWileyPdf(metaPdf) : '';
 
     const selectors = [
+      'a.al-link.pdf',
+      'a.article-pdfLink',
+      'a.article-pdf',
       'a.pdf-download',
       'a[href*="/pdfft"]',
       'a[href*="/action/showPdf"]',
@@ -185,41 +236,84 @@
       'a[data-track-action="download pdf"]',
       'a.c-pdf-download__link',
       'a.article-tools__ctrl--pdf',
-      'a.al-link.pdf',
       'a.show-pdf',
       'a[href*="/pmc/articles/"][href*="/pdf/"]',
       'a[href*="/doi/pdfdirect/"]',
       'a[href*="/doi/epdf/"]',
       'link[rel="alternate"][type="application/pdf"]'
     ];
+    const domUrls = [];
     for (const sel of selectors) {
-      const el = document.querySelector(sel);
-      const href = el && (el.href || el.getAttribute('href'));
-      if (href) {
-        try { return normalizeWileyPdf(new URL(href, location.href).href); } catch {}
+      document.querySelectorAll(sel).forEach(el => {
+        const raw = el.href || el.getAttribute('href') || el.getAttribute('data-article-url') || '';
+        if (!raw) return;
+        try {
+          const resolved = normalizeWileyPdf(new URL(raw, location.href).href);
+          if (/^https?:\/\//i.test(resolved) && !/(\+html|\.html)(\?|#|$)/i.test(resolved)) {
+            domUrls.push(resolved);
+          }
+        } catch {}
+      });
+    }
+    if (!normMeta && !domUrls.length) {
+      for (const a of document.querySelectorAll('a[href]')) {
+        const txt = (a.textContent || '').replace(/\s+/g, ' ').trim();
+        if (/^(download\s+pdf|view\s+pdf|article\s+pdf|pdf)$/i.test(txt) && !/issue/i.test(txt)) {
+          try {
+            const resolved = normalizeWileyPdf(new URL(a.getAttribute('href'), location.href).href);
+            if (/^https?:\/\//i.test(resolved)) domUrls.push(resolved);
+          } catch {}
+        }
       }
     }
-    for (const a of document.querySelectorAll('a[href]')) {
-      const txt = (a.textContent || '').replace(/\s+/g, ' ').trim();
-      if (/^(download\s+pdf|view\s+pdf|pdf)$/i.test(txt) && !/issue/i.test(txt)) {
-        try { return normalizeWileyPdf(new URL(a.getAttribute('href'), location.href).href); } catch {}
-      }
+
+    const signedCdnRe = /(silverchair-cdn\.com|watermark\.silverchair\.com|sciencedirectassets\.com|[?&](Signature|token|guestAccessKey|md5)=)/i;
+    const ordered = [];
+    const pushUnique = u => {
+      if (!u) return;
+      const bare = u.split('#')[0];
+      if (!ordered.some(x => x.split('#')[0] === bare)) ordered.push(u);
+    };
+    for (const u of domUrls) {
+      if (signedCdnRe.test(u)) pushUnique(u);
     }
-    return '';
+    if (normMeta) pushUnique(normMeta);
+    for (const u of domUrls) pushUnique(u);
+    return ordered;
   }
 
+  const SECTION_HEADING_RE = /^(abstract|background(\s+and\s+aims)?|aims?|objectives?|introduction|methods?|materials?\s+and\s+methods?|results?|discussion|conclusions?|summary|references|bibliography|acknowledg(e)?ments?|funding|disclosures?|conflicts?\s+of\s+interest|supplementary\s+(data|materials?|information|files?|tables?|appendix)|supporting\s+information|supplemental\s+(data|materials?|information|files?)|online\s+supplementary\s+materials?|data\s+availability(\s+statement)?)$/i;
+  const GENERIC_LINK_TEXT_RE = /^(download(\s+[a-z0-9.+-]+){0,6}(\s*\([^)]*\))?|pdf|xlsx|xlsm|csv|docx|pptx|zip|view|open|file|supplementary\s+(data|materials?|information|file)|supporting\s+information|supplemental\s+(data|materials?|information)|下载.*|打开|查看)$/i;
+
   function contextLabelForLink(a) {
-    const direct = (a.getAttribute('aria-label') || a.getAttribute('title') || a.textContent || '').replace(/\s+/g, ' ').trim();
-    const container = a.closest('[data-test*="supp"], .supplemental-information__item, .Appendices section, .DownloadLink, li, tr, figure, .c-article-supplementary__item, dd, div');
+    const rawDirect = (a.getAttribute('aria-label') || a.getAttribute('title') || a.textContent || '').replace(/\s+/g, ' ').trim();
+    const direct = SECTION_HEADING_RE.test(rawDirect) ? '' : rawDirect;
+
+    let container = a.closest('[data-test*="supp" i], .supplemental-information__item, .supplementary-material, .dataSuppLink, [id^="mmc" i], [id^="appsec" i], .Appendices section, .DownloadLink, .c-article-supplementary__item, li, tr, figure, dd');
+    if (!container) {
+      const near = a.closest('p, div');
+      if (near && (near.textContent || '').trim().length <= 260 && near.querySelectorAll('a[href]').length <= 3) {
+        container = near;
+      }
+    }
+
     let heading = '';
     if (container) {
-      const h = container.querySelector('h3, h4, h5, strong, b, .captions, .c-article-supplementary__title, dt');
-      if (h && !a.contains(h)) heading = h.textContent.replace(/\s+/g, ' ').trim();
+      const h = container.querySelector('h3, h4, h5, strong, b, .captions, .caption, .c-article-supplementary__title, .dataSuppLinkTitle, dt');
+      if (h && !a.contains(h)) {
+        const candidate = h.textContent.replace(/\s+/g, ' ').trim();
+        if (!SECTION_HEADING_RE.test(candidate)) heading = candidate;
+      }
     }
-    if (heading && direct && !heading.toLowerCase().includes(direct.toLowerCase()) && /^(download|pdf|xlsx|docx|view|open|下载)/i.test(direct)) {
+
+    if (heading && (!direct || GENERIC_LINK_TEXT_RE.test(direct))) {
+      return heading.length <= 100 ? heading : heading.slice(0, 100);
+    }
+    if (heading && direct && !heading.toLowerCase().includes(direct.toLowerCase()) && heading.length > direct.length && heading.length <= 100 && !/\.[a-z0-9]{2,5}\]?$/i.test(direct)) {
       return heading;
     }
-    return heading && heading.length > direct.length && heading.length <= 100 ? heading : (direct || heading);
+    if (direct && !GENERIC_LINK_TEXT_RE.test(direct)) return direct;
+    return heading || '';
   }
 
   function classifyLink(href, label, sectionText) {
@@ -251,6 +345,32 @@
     return clean || 'attachment';
   }
 
+  function dedupeUrlKey(rawUrl) {
+    try {
+      const u = new URL(rawUrl, location.href);
+      u.hash = '';
+      const volatileRe = /^(expires|signature|key-pair-id|policy|token|x-amz-[a-z0-9_-]+|awsaccesskeyid|md5|pid|download|utm_[a-z0-9_]+)$/i;
+      for (const k of Array.from(u.searchParams.keys())) {
+        if (volatileRe.test(k)) u.searchParams.delete(k);
+      }
+      u.searchParams.sort();
+      return u.href;
+    } catch {
+      return String(rawUrl || '').split('#')[0];
+    }
+  }
+
+  function urlExpiresEpoch(rawUrl) {
+    try {
+      const u = new URL(rawUrl, location.href);
+      const exp = u.searchParams.get('Expires') || u.searchParams.get('expires') || '';
+      const n = parseInt(exp, 10);
+      return Number.isFinite(n) ? n : 0;
+    } catch {
+      return 0;
+    }
+  }
+
   function canonicalSuppKey(href, label) {
     const cleanHref = href.split('#')[0];
     const extMatch = `${cleanHref} ${label}`.match(/\.(pdf|xlsx|xlsm|csv|tsv|docx|pptx|zip|gz|txt)(\?|#|\b|\]|$)/i);
@@ -267,14 +387,25 @@
   function scanCandidates() {
     const items = [];
     const seen = new Set();
+    const byUrlKey = new Map();
     const bySuppKey = new Map();
-    const mainPdf = findMainPdfUrl();
-    if (mainPdf) {
-      seen.add(mainPdf.split('#')[0]);
+    const pageBare = location.href.split('#')[0];
+    const pageDedupe = dedupeUrlKey(pageBare);
+    seen.add(pageBare);
+    seen.add(pageDedupe);
+
+    const mainPdfUrls = findMainPdfUrls();
+    if (mainPdfUrls.length) {
+      for (const u of mainPdfUrls) {
+        seen.add(u.split('#')[0]);
+        seen.add(dedupeUrlKey(u));
+      }
+      const primaryMain = mainPdfUrls[0];
       items.push({
         id: 'main-pdf',
-        url: mainPdf,
-        fileName: guessFileName(mainPdf, '正文 PDF'),
+        url: primaryMain,
+        fallbackUrls: mainPdfUrls.slice(1),
+        fileName: guessFileName(primaryMain, '正文 PDF'),
         label: '正文 PDF',
         kind: 'fulltext',
         roleHint: 'fulltext',
@@ -283,7 +414,7 @@
       });
     }
 
-    const fileExtRe = /\.(pdf|xlsx|xlsm|csv|tsv|docx|pptx|zip|gz|txt|md)(\?|#|$)/i;
+    const fileExtRe = /\.(pdf|xlsx|xlsm|csv|tsv|docx|pptx|zip|gz|txt|md)(\?|$)/i;
     const suppPathRe = /(\/esm\/|MediaObjects|MOESM|\bmmc\d+|highwire\/filestream|inline-supplementary-material|\/suppl\/|peer[-_]?review[-_]?file)/i;
     const blockedHostRe = /(^|\.)(google\.com|google\.cn|scholar\.google\.[a-z.]+|scopus\.com|webofscience\.com|clarivate\.com|crossref\.org|orcid\.org|altmetric\.com|plu\.mx|mendeley\.com|researchgate\.net|twitter\.com|x\.com|facebook\.com|linkedin\.com)$/i;
 
@@ -294,14 +425,14 @@
       if (!/^https?:\/\//i.test(href)) return;
       if (blockedHostRe.test(parsedUrl.hostname)) return;
       if (parsedUrl.hostname === 'pubmed.ncbi.nlm.nih.gov') return;
-      if (parsedUrl.hostname.endsWith('doi.org') && !fileExtRe.test(href)) return;
 
       const bare = href.split('#')[0];
-      if (seen.has(bare)) return;
-      if (/\/(login|signin|shibboleth|cite|export|rightslink|permissions|scholar_lookup|showFullTableHTML)\b/i.test(href)) return;
-      if (/\/(gr\d+|fx\d+)(_lrg)?\.(jpg|jpeg|png|gif|tif|webp)(\?|#|$)/i.test(href)) return;
-      if (/full[\s_-]?issue/i.test((a.textContent || '') + ' ' + href)) return;
-      if (/[?&]with-ds=yes\b/i.test(href)) return;
+      if (bare === pageBare || seen.has(bare) || dedupeUrlKey(bare) === pageDedupe) return;
+      if (parsedUrl.hostname.endsWith('doi.org') && !fileExtRe.test(bare)) return;
+      if (/\/(login|signin|shibboleth|cite|export|rightslink|permissions|scholar_lookup|showFullTableHTML)\b/i.test(bare)) return;
+      if (/\/(gr\d+|fx\d+)(_lrg)?\.(jpg|jpeg|png|gif|tif|webp)(\?|$)/i.test(bare)) return;
+      if (/full[\s_-]?issue/i.test((a.textContent || '') + ' ' + bare)) return;
+      if (/[?&]with-ds=yes\b/i.test(bare)) return;
 
       // Never pick up citations, bibliography, related-articles, tabs, or footer links as supplements.
       if (a.closest('#references, #bibliography, .references, .bibliography, [id*="reference" i], [id*="bibliograph" i], [class*="reference" i], [class*="bibliograph" i], [class*="related" i], [class*="metrics" i], [role="tablist"], footer, nav')) {
@@ -312,22 +443,42 @@
       const secTitle = sec ? ((sec.querySelector('h2, h3, h4') || {}).textContent || sec.id || '') : '';
       const label = contextLabelForLink(a);
 
-      const isExt = fileExtRe.test(href) || /[?&]download=(true|1)\b/i.test(href);
+      // Always match extensions and supplement path patterns against `bare` (without `#hash`) so in-page `#mmc1` anchors are never mistaken for files.
+      const isExt = fileExtRe.test(bare) || /[?&]download=(true|1)\b/i.test(bare);
       // Skip HighWire / publisher HTML section tabs like `.supplementary-material` or `/supplementary-materials` that are not actual files.
-      if (!isExt && /(\.supplementary-material|\/supplementary-materials?|\/suppl\/DC\d+)\/?(\?|#|$)/i.test(href)) return;
+      if (!isExt && /(\.supplementary-material|\/supplementary-materials?|\/suppl\/DC\d+)\/?(\?|$)/i.test(bare)) return;
       if (!isExt && /^(supplementary\s+materials?|supporting\s+information|supplemental\s+information)$/i.test(label.trim())) return;
 
-      const isSuppPath = suppPathRe.test(href) && (isExt || /filestream|MOESM|\bmmc\d+/i.test(href));
+      const isSuppPath = suppPathRe.test(bare) && (isExt || /filestream|MOESM|\bmmc\d+/i.test(bare));
       const inSuppSection = !!sec && isExt;
-      const isPeerFile = isExt && /peer[\s_-]?review|review[\s_-]?file|decision[\s_-]?letter|author[\s_-]?response/i.test(`${href} ${label}`);
+      const isPeerFile = isExt && /peer[\s_-]?review|review[\s_-]?file|decision[\s_-]?letter|author[\s_-]?response/i.test(`${bare} ${label}`);
 
       if (!isSuppPath && !inSuppSection && !isPeerFile) return;
 
       seen.add(bare);
-      const role = classifyLink(href, label, secTitle);
-      const fileName = guessFileName(href, label);
-      const isArchive = /\.(zip|gz|tar)(\?|#|$)/i.test(href);
-      const suppKey = canonicalSuppKey(href, label);
+      const normHref = normalizeWileyPdf(bare);
+      const urlKey = dedupeUrlKey(normHref);
+      const role = classifyLink(normHref, label, secTitle);
+      const fileName = guessFileName(normHref, label);
+      const isArchive = /\.(zip|gz|tar)(\?|$)/i.test(normHref);
+      const suppKey = canonicalSuppKey(normHref, label);
+
+      // Deduplicate identical CDN asset paths that only differ in CloudFront / S3 signature query parameters.
+      if (byUrlKey.has(urlKey)) {
+        const existing = items[byUrlKey.get(urlKey)];
+        if (existing) {
+          if (label && (existing.label === existing.fileName || GENERIC_LINK_TEXT_RE.test(existing.label) || SECTION_HEADING_RE.test(existing.label))) {
+            existing.label = label;
+          }
+          if (urlExpiresEpoch(normHref) > urlExpiresEpoch(existing.url)) {
+            existing.fallbackUrls = [existing.url, ...(existing.fallbackUrls || [])];
+            existing.url = normHref;
+          } else if (normHref !== existing.url) {
+            existing.fallbackUrls = [...(existing.fallbackUrls || []), normHref];
+          }
+        }
+        return;
+      }
 
       if (suppKey && bySuppKey.has(suppKey)) {
         const existing = items[bySuppKey.get(suppKey)];
@@ -335,17 +486,22 @@
         if (existing && /^data\s+supplement\s+\d+$/i.test(existing.label) && label && !/^data\s+supplement/i.test(label)) {
           existing.label = label;
         }
-        if (existing && /highwire\/filestream/i.test(href) && !/highwire\/filestream/i.test(existing.url)) {
-          existing.url = href;
-          existing.fileName = guessFileName(href, existing.label);
+        if (existing && /highwire\/filestream/i.test(normHref) && !/highwire\/filestream/i.test(existing.url)) {
+          existing.fallbackUrls = [existing.url, ...(existing.fallbackUrls || [])];
+          existing.url = normHref;
+          existing.fileName = guessFileName(normHref, existing.label);
+        } else if (existing && normHref !== existing.url) {
+          existing.fallbackUrls = [...(existing.fallbackUrls || []), normHref];
         }
         return;
       }
 
+      byUrlKey.set(urlKey, items.length);
       if (suppKey) bySuppKey.set(suppKey, items.length);
       items.push({
         id: `att-${items.length}`,
-        url: normalizeWileyPdf(href),
+        url: normHref,
+        fallbackUrls: [],
         fileName,
         label: label || fileName,
         kind: 'supplement',
@@ -360,19 +516,107 @@
 
   function gmRequest(opts) {
     return new Promise((resolve, reject) => {
-      GM_xmlhttpRequest({
+      const timeoutMs = opts.timeout || 120000;
+      let settled = false;
+      let handle = null;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try { if (handle && typeof handle.abort === 'function') handle.abort(); } catch {}
+        reject(new Error('请求超时'));
+      }, timeoutMs);
+
+      const details = {
         method: opts.method || 'GET',
         url: opts.url,
         headers: opts.headers || {},
         data: opts.data,
         responseType: opts.responseType || 'text',
         anonymous: false,
-        timeout: opts.timeout || 120000,
-        onload: res => resolve(res),
-        onerror: err => reject(new Error(err.error || '网络请求失败')),
-        ontimeout: () => reject(new Error('请求超时'))
-      });
+        timeout: timeoutMs,
+        onload: res => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(res);
+        },
+        onerror: err => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error((err && err.error) || '网络请求失败'));
+        },
+        ontimeout: () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('请求超时'));
+        }
+      };
+      if (typeof opts.fetch === 'boolean') details.fetch = opts.fetch;
+      if (opts.cookie) details.cookie = opts.cookie;
+      if (opts.cookiePartition) details.cookiePartition = opts.cookiePartition;
+      handle = GM_xmlhttpRequest(details);
     });
+  }
+
+  function gmCookieListOnce(query) {
+    return new Promise(resolve => {
+      const fn = (typeof GM_cookie === 'object' && GM_cookie && typeof GM_cookie.list === 'function')
+        ? GM_cookie.list.bind(GM_cookie)
+        : (typeof GM_cookie === 'function' ? GM_cookie : null);
+      if (!fn) {
+        resolve([]);
+        return;
+      }
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) {
+          done = true;
+          resolve([]);
+        }
+      }, 1500);
+      try {
+        fn(query, (cookies, err) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve(!err && Array.isArray(cookies) ? cookies : []);
+        });
+      } catch {
+        if (!done) {
+          done = true;
+          clearTimeout(timer);
+          resolve([]);
+        }
+      }
+    });
+  }
+
+  async function collectGmCookies(targetUrl) {
+    const merged = new Map();
+    const absorb = list => {
+      for (const c of list || []) {
+        if (c && c.name && typeof c.value === 'string') merged.set(c.name, c.value);
+      }
+    };
+    absorb(await gmCookieListOnce({ url: targetUrl }));
+    absorb(await gmCookieListOnce({ url: targetUrl, partitionKey: {} }));
+    absorb(await gmCookieListOnce({ url: targetUrl, partitionKey: { topLevelSite: location.origin } }));
+    try {
+      const u = new URL(targetUrl, location.href);
+      if (location.hostname === u.hostname || location.hostname.endsWith(`.${u.hostname}`) || u.hostname.endsWith(`.${location.hostname}`)) {
+        for (const part of (document.cookie || '').split(';')) {
+          const eq = part.indexOf('=');
+          if (eq > 0) {
+            const k = part.slice(0, eq).trim();
+            const v = part.slice(eq + 1).trim();
+            if (k && !merged.has(k)) merged.set(k, v);
+          }
+        }
+      }
+    } catch {}
+    return Array.from(merged.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
   }
 
   async function bridgeGetStatus(meta, libraryId) {
@@ -385,10 +629,16 @@
       method: 'GET',
       url: `${BRIDGE_BASE}/status?${q.toString()}`,
       headers: { 'X-Wisp-Bridge': BRIDGE_HEADER },
-      timeout: 5000
+      timeout: 8000
     });
-    if (res.status !== 200) throw new Error(`HTTP ${res.status}`);
-    return JSON.parse(res.responseText);
+    let parsed = null;
+    try { parsed = JSON.parse(res.responseText || '{}'); } catch {}
+    if (res.status !== 200 || !parsed || !parsed.ok) {
+      const err = new Error((parsed && parsed.error) || `HTTP ${res.status}`);
+      if (parsed && parsed.bridgeOnline) err._bridgeOnline = true;
+      throw err;
+    }
+    return parsed;
   }
 
   async function bridgePostIngest(payload) {
@@ -422,24 +672,65 @@
     return head.startsWith('<!doctype html') || head.startsWith('<html') || head.startsWith('<head') || head.startsWith('<body');
   }
 
+  function cleanExtractedUrl(raw) {
+    return String(raw || '')
+      .replace(/\\u0026/gi, '&')
+      .replace(/\\\//g, '/')
+      .replace(/&amp;/gi, '&')
+      .replace(/['"\\]+$/, '')
+      .trim();
+  }
+
+  function isPlausiblePdfTarget(urlStr, baseBare) {
+    if (!urlStr) return false;
+    const bare = urlStr.split('#')[0];
+    if (!/^https?:\/\//i.test(bare) || bare === baseBare) return false;
+    if (/sdfestaticassets|\/1px\.png\b/i.test(bare)) return false;
+    if (/\.(png|gif|jpe?g|svg|webp|ico|css|js|woff2?)(\?|$)/i.test(bare)) return false;
+    return true;
+  }
+
   function extractEmbeddedPdfUrl(htmlText, baseUrl) {
+    const baseBare = (baseUrl || '').split('#')[0];
+    // 1. Direct signed CDN PDF stream URLs (ScienceDirect S3 / Silverchair watermark02 / OUP CloudFront).
+    const cdnMatch = htmlText.match(/https?:\/\/(?:pdf\.sciencedirectassets\.com|watermark\d*\.silverchair\.com|oup\.silverchair-cdn\.com)\/[^"'\s<>]+/i);
+    if (cdnMatch) {
+      const cleaned = cleanExtractedUrl(cdnMatch[0]);
+      if (isPlausiblePdfTarget(cleaned, baseBare)) return cleaned;
+    }
     try {
       const doc = new DOMParser().parseFromString(htmlText, 'text/html');
-      const meta = doc.querySelector('meta[name="citation_pdf_url" i], meta[property="citation_pdf_url" i]');
-      if (meta && meta.content) return new URL(meta.content, baseUrl).href;
-      const frame = doc.querySelector('iframe[src*="pdf" i], iframe[src*="sciencedirectassets" i], embed[type="application/pdf"], embed[src*=".pdf" i], object[data*=".pdf" i]');
-      if (frame) {
-        const src = frame.getAttribute('src') || frame.getAttribute('data');
-        if (src) return new URL(src, baseUrl).href;
-      }
+      // 2. Meta refresh redirect (e.g. ScienceDirect /pdfft wrapper).
       const refresh = doc.querySelector('meta[http-equiv="refresh" i]');
       if (refresh && refresh.content) {
-        const m = refresh.content.match(/url=(.+)$/i);
-        if (m) return new URL(m[1].trim().replace(/^['"]|['"]$/g, ''), baseUrl).href;
+        const m = refresh.content.match(/url\s*=\s*(.+)$/i);
+        if (m) {
+          const resolved = new URL(cleanExtractedUrl(m[1].trim().replace(/^['"]|['"]$/g, '')), baseUrl).href;
+          if (isPlausiblePdfTarget(resolved, baseBare)) return resolved;
+        }
+      }
+      // 3. Explicit redirect fallback link (e.g. ScienceDirect #redirect-message-link).
+      const redirLink = doc.querySelector('a#redirect-message-link[href], a[href*="pdf.sciencedirectassets.com" i], a[href*="watermark"][href*="silverchair.com" i]');
+      if (redirLink) {
+        const resolved = new URL(redirLink.getAttribute('href'), baseUrl).href;
+        if (isPlausiblePdfTarget(resolved, baseBare)) return resolved;
+      }
+      // 4. Embedded PDF viewer frames (strictly excluding <noscript> tracking pixels and static asset images).
+      const frames = doc.querySelectorAll('iframe[src*="pdf.sciencedirectassets.com" i], iframe[src*="silverchair" i], iframe[src*="pdf" i], embed[type="application/pdf"], embed[src*=".pdf" i], object[data*=".pdf" i]');
+      for (const frame of frames) {
+        if (frame.closest('noscript')) continue;
+        const src = frame.getAttribute('src') || frame.getAttribute('data');
+        if (!src) continue;
+        const resolved = new URL(src, baseUrl).href;
+        if (isPlausiblePdfTarget(resolved, baseBare)) return resolved;
+      }
+      // 5. Alternate citation_pdf_url meta if pointing to a different endpoint.
+      const meta = doc.querySelector('meta[name="citation_pdf_url" i], meta[property="citation_pdf_url" i]');
+      if (meta && meta.content) {
+        const resolved = new URL(meta.content, baseUrl).href;
+        if (isPlausiblePdfTarget(resolved, baseBare)) return resolved;
       }
     } catch {}
-    const sd = htmlText.match(/https:\/\/pdf\.sciencedirectassets\.com\/[^"'\s<>\\]+/i);
-    if (sd) return sd[0].replace(/&amp;/g, '&');
     return '';
   }
 
@@ -487,6 +778,7 @@
     const t0 = Date.now();
     let retries = 0;
     const maxRetries = 3;
+    let windowFetchError = '';
 
     // 1. Same-origin window.fetch (carries exact tab Cloudflare clearance & session cookies).
     try {
@@ -505,14 +797,16 @@
               httpStatus: r.status,
               contentType: ct,
               retries,
-              elapsedMs: Date.now() - t0
+              elapsedMs: Date.now() - t0,
+              windowFetchError: ''
             };
           }
+          const maxSameOriginAttempts = r.status === 403 ? 2 : maxRetries;
           if (r.status === 403 || r.status === 429 || r.status === 502 || r.status === 503 || r.status === 504) {
-            if (attempt < maxRetries) {
+            if (attempt < maxSameOriginAttempts) {
               retries++;
               const wait = retryWaitMs(r.headers.get('retry-after'), attempt);
-              if (onRetryNote) onRetryNote(`HTTP ${r.status} 站点频控，在当前标签页等待 ${(wait / 1000).toFixed(1)}s 后重试 (${retries}/${maxRetries})…`);
+              if (onRetryNote) onRetryNote(`HTTP ${r.status} 站点频控，在当前标签页等待 ${(wait / 1000).toFixed(1)}s 后重试 (${retries}/${maxSameOriginAttempts})…`);
               await sleep(wait);
               continue;
             }
@@ -522,20 +816,41 @@
             err._trace = { via: 'window.fetch', httpStatus: r.status, contentType: ct, finalUrl: r.url || target.href, retries, elapsedMs: Date.now() - t0 };
             throw err;
           }
-          // Fall through to GM_xmlhttpRequest as last resort if window.fetch still couldn't complete.
+          windowFetchError = `HTTP ${r.status}`;
           break;
         }
       }
     } catch (e) {
       if (e && e._trace) throw e;
+      // Commonly TypeError: Failed to fetch when same-origin PDF endpoint 302-redirects to a cross-origin CDN without CORS.
+      windowFetchError = (e && e.message) ? e.message : String(e);
     }
 
-    // 2. Cross-origin capable GM_xmlhttpRequest with 429/5xx backoff retry.
+    // 2. Cross-origin capable GM_xmlhttpRequest with Referer, MV3 fetch transport escalation, and GM_cookie fallback.
+    const acceptLang = (navigator.languages && navigator.languages.length ? navigator.languages.join(',') : navigator.language) || 'en-US,en;q=0.9';
+    const gmModes = [
+      { fetch: false, withCookies: false, label: 'GM_xmlhttpRequest', accept: 'application/pdf,application/octet-stream,*/*;q=0.9' },
+      { fetch: true, withCookies: false, label: 'GM_xmlhttpRequest(fetch)', accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8' },
+      { fetch: true, withCookies: true, label: 'GM_xmlhttpRequest(fetch+cookie)', accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8' }
+    ];
+    let modeIdx = 0;
+
     for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const mode = gmModes[Math.min(modeIdx, gmModes.length - 1)];
+      let cookieStr = '';
+      if (mode.withCookies) {
+        cookieStr = await collectGmCookies(url);
+      }
       const res = await gmRequest({
         method: 'GET',
         url,
-        headers: { Accept: 'application/pdf,*/*;q=0.8' },
+        fetch: mode.fetch,
+        cookie: cookieStr || undefined,
+        headers: {
+          Accept: mode.accept,
+          'Accept-Language': acceptLang,
+          Referer: location.href
+        },
         responseType: 'arraybuffer'
       });
       const ct = parseHeaderValue(res.responseHeaders, 'content-type');
@@ -544,12 +859,21 @@
         return {
           bytes,
           finalUrl: res.finalUrl || url,
-          via: 'GM_xmlhttpRequest',
+          via: mode.label,
           httpStatus: res.status,
           contentType: ct,
           retries,
-          elapsedMs: Date.now() - t0
+          elapsedMs: Date.now() - t0,
+          windowFetchError
         };
+      }
+      if (res.status === 403 && modeIdx + 1 < gmModes.length && attempt < maxRetries) {
+        modeIdx++;
+        retries++;
+        const nextLabel = gmModes[modeIdx].label;
+        if (onRetryNote) onRetryNote(`HTTP 403，切换通道 ${nextLabel} 重试 (${retries}/${maxRetries})…`);
+        await sleep(900);
+        continue;
       }
       if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
         retries++;
@@ -561,7 +885,8 @@
       const errBytes = res.response ? new Uint8Array(res.response) : new Uint8Array(0);
       const err = new Error(`HTTP ${res.status}`);
       err._trace = {
-        via: 'GM_xmlhttpRequest',
+        via: mode.label,
+        windowFetchError,
         httpStatus: res.status,
         contentType: ct,
         finalUrl: res.finalUrl || url,
@@ -576,9 +901,9 @@
   }
 
   async function fetchSmartBytes(url, expectPdf, onRetryNote) {
-    let first = await fetchRawBytes(url, onRetryNote);
-    let { bytes, finalUrl, via, httpStatus, contentType, retries, elapsedMs } = first;
-    // Unwrap intermediate HTML PDF viewer wrappers (e.g. ScienceDirect / Gastroenterology / Wiley).
+    const first = await fetchRawBytes(url, onRetryNote);
+    let { bytes, finalUrl, via, httpStatus, contentType, retries, elapsedMs, windowFetchError } = first;
+    // Unwrap intermediate HTML PDF viewer wrappers (e.g. ScienceDirect / Gastroenterology / Wiley / Silverchair).
     if ((expectPdf || /\.pdf(\?|#|$)/i.test(url)) && !hasPdfMagic(bytes) && looksLikeHtml(bytes)) {
       const html = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
       const inner = extractEmbeddedPdfUrl(html, finalUrl);
@@ -591,6 +916,7 @@
         contentType = second.contentType;
         retries += second.retries;
         elapsedMs += second.elapsedMs;
+        if (!windowFetchError && second.windowFetchError) windowFetchError = second.windowFetchError;
       }
     }
     return {
@@ -601,6 +927,7 @@
         requestedUrl: url,
         finalUrl,
         via,
+        windowFetchError: windowFetchError || undefined,
         httpStatus,
         contentType,
         sizeBytes: bytes.length,
@@ -609,6 +936,22 @@
         elapsedMs
       }
     };
+  }
+
+  async function fetchItemWithFallbacks(it, onRetryNote) {
+    const candidates = [it.url, ...(it.fallbackUrls || [])].filter(Boolean);
+    let lastErr = null;
+    for (let uIdx = 0; uIdx < candidates.length; uIdx++) {
+      try {
+        return await fetchSmartBytes(candidates[uIdx], it.kind === 'fulltext', onRetryNote);
+      } catch (err) {
+        lastErr = err;
+        if (uIdx + 1 < candidates.length && onRetryNote) {
+          onRetryNote(`主链接失败 (${err.message})，尝试备用链接…`);
+        }
+      }
+    }
+    throw lastErr || new Error('无可用下载链接');
   }
 
   function bytesToBase64(u8) {
@@ -650,6 +993,7 @@
     hiddenForPage: false,
     listFolded: false,
     online: false,
+    bridgeAlive: false,
     busy: false,
     statusText: '',
     statusTone: 'muted',
@@ -781,6 +1125,7 @@
     state.hiddenForPage = false;
     state.meta = collectMetadata();
     state.items = scanCandidates();
+    saveRecentPaperCtx(state.meta, state.items.filter(x => x.kind === 'fulltext').map(x => x.url), state.selectedLibrary);
     if (forceOpen) state.open = true;
     render();
     refreshStatus();
@@ -790,9 +1135,11 @@
     try {
       const s = await bridgeGetStatus(state.meta, libOverride || state.selectedLibrary);
       state.online = true;
+      state.bridgeAlive = true;
       state.libraries = s.libraries || [];
       state.selectedLibrary = libOverride || state.selectedLibrary || s.defaultLibrary || '';
       state.matched = s.matched;
+      saveRecentPaperCtx(state.meta, state.items.filter(x => x.kind === 'fulltext').map(x => x.url), state.selectedLibrary);
       const heldFiles = (state.matched && state.matched.files) || [];
       const heldNames = new Set(heldFiles.map(f => String(f.title || '').toLowerCase()));
       const heldSuppKeys = new Set(heldFiles.map(f => canonicalSuppKey(f.title || '', f.note || '')).filter(Boolean));
@@ -807,20 +1154,33 @@
         if (it.alreadyStored) it.checked = false;
       });
       state.statusText = '';
-    } catch {
+    } catch (err) {
       state.online = false;
-      state.statusTone = 'warn';
-      state.statusText = '本地 wisp_bridge 未启动（双击 start-background.vbs 启动后再点刷新）';
+      if (err && err._bridgeOnline) {
+        state.bridgeAlive = true;
+        state.statusTone = 'err';
+        state.statusText = err.message;
+      } else {
+        state.bridgeAlive = false;
+        state.statusTone = 'warn';
+        state.statusText = '本地 wisp_bridge 未启动（双击 start-background.vbs 启动后再点刷新）';
+      }
     }
     render();
   }
 
   async function runIngest() {
     if (state.busy) return;
+    if (state.matched && state.matched.inTrash) {
+      state.statusTone = 'err';
+      state.statusText = '该篇文献当前在 Wisp Study 回收站中，请先在客户端回收站恢复后再挂入文件。';
+      render();
+      return;
+    }
     const chosen = state.items.filter(x => x.checked);
     if (chosen.length === 0 && state.matched) {
       state.statusTone = 'warn';
-      state.statusText = '请至少勾选一个要发送的文件，或在下方粘贴文件链接。';
+      state.statusText = '请至少勾选一个要发送的文件，或在下方粘贴链接 / 拖入本地文件。';
       render();
       return;
     }
@@ -829,15 +1189,45 @@
     const filesPayload = [];
     const clientTraces = [];
     const localErrors = [];
+    let hitCloudflareBlock = false;
 
     let prevBytesLen = 0;
     for (let i = 0; i < chosen.length; i++) {
-      if (i > 0) await sleep(prevBytesLen > 5 * 1024 * 1024 ? 1500 : 900);
       const it = chosen[i];
+      if (it.localBytes && it.localBytes.length) {
+        const bytes = it.localBytes;
+        const trace = {
+          ok: true,
+          label: it.label,
+          requestedUrl: location.href,
+          finalUrl: location.href,
+          via: 'local-file',
+          httpStatus: 200,
+          contentType: 'application/octet-stream',
+          sizeBytes: bytes.length,
+          headPreview: previewHead(bytes),
+          retries: 0,
+          elapsedMs: 0
+        };
+        clientTraces.push(trace);
+        filesPayload.push({
+          url: location.href,
+          fileName: it.fileName || 'attachment',
+          kind: it.kind,
+          roleHint: it.roleHint,
+          linkText: it.note ? '' : it.fileName,
+          note: it.note || '',
+          dataBase64: bytesToBase64(bytes),
+          trace
+        });
+        continue;
+      }
+
+      if (i > 0 && prevBytesLen > 0) await sleep(prevBytesLen > 5 * 1024 * 1024 ? 1500 : 900);
       state.statusText = `正在拉取 (${i + 1}/${chosen.length})：${it.label}…`;
       render();
       try {
-        const { bytes, finalUrl, trace } = await fetchSmartBytes(it.url, it.kind === 'fulltext', note => {
+        const { bytes, finalUrl, trace } = await fetchItemWithFallbacks(it, note => {
           state.statusText = `(${i + 1}/${chosen.length}) ${it.label}：${note}`;
           render();
         });
@@ -856,12 +1246,16 @@
         });
       } catch (err) {
         const extra = (err && err._trace) || {};
+        if (extra.httpStatus === 403 && /just a moment|cloudflare|challenge/i.test(extra.headPreview || '')) {
+          hitCloudflareBlock = true;
+        }
         clientTraces.push({
           ok: false,
           label: it.label,
           requestedUrl: it.url,
           finalUrl: extra.finalUrl || '',
           via: extra.via || 'unknown',
+          windowFetchError: extra.windowFetchError || undefined,
           httpStatus: extra.httpStatus || 0,
           contentType: extra.contentType || '',
           sizeBytes: extra.sizeBytes || 0,
@@ -874,6 +1268,10 @@
       }
     }
 
+    const cfTip = hitCloudflareBlock
+      ? '；若站点 Cloudflare 拦截后台拉取，可点页面 PDF 打开后复制地址栏链接点「+正文」，或直接将已下载文件拖入本面板 / 点「📂」'
+      : '';
+
     if (filesPayload.length === 0 && chosen.length > 0) {
       await bridgePostLog({
         event: 'ingest_all_fetch_failed',
@@ -885,7 +1283,7 @@
       });
       state.busy = false;
       state.statusTone = 'err';
-      state.statusText = `${localErrors.join('；')}（已写入诊断日志，点右上角 📋 查看详情）`;
+      state.statusText = `${localErrors.join('；')}${cfTip}（已写入诊断日志，点右上角 📋 查看详情）`;
       render();
       return;
     }
@@ -908,10 +1306,11 @@
       await refreshStatus(state.selectedLibrary);
       if (allFails.length === 0) {
         state.statusTone = 'ok';
-        state.statusText = `已送入「${res.libraryName}」（新增 ${savedN} 个${skipN ? `，已存在跳过 ${skipN} 个` : ''}）。在 Wisp Study 点一下该篇「未读/已读」即可原地秒刷新。`;
+        const inboxNote = res.inInbox ? '（文献仍保留在「筛选」队列待你判断）' : '';
+        state.statusText = `已送入「${res.libraryName}」（新增 ${savedN} 个${skipN ? `，已存在跳过 ${skipN} 个` : ''}）${inboxNote}。切回 Wisp Study 窗口即自动刷新显示。`;
       } else {
         state.statusTone = 'warn';
-        state.statusText = `保存 ${savedN} 个${skipN ? `，跳过 ${skipN} 个` : ''}，失败 ${allFails.length} 个（点右上角 📋 查看诊断日志）：${allFails.join('；')}`;
+        state.statusText = `保存 ${savedN} 个${skipN ? `，跳过 ${skipN} 个` : ''}，失败 ${allFails.length} 个（点右上角 📋 查看诊断日志）：${allFails.join('；')}${cfTip}`;
       }
     } catch (err) {
       state.busy = false;
@@ -924,11 +1323,17 @@
   function addCustomUrl(rawText, asKind) {
     const urls = (rawText || '').split(/\s+/).map(s => s.trim()).filter(s => /^https?:\/\//i.test(s));
     if (!urls.length) return false;
+    if (asKind === 'fulltext') {
+      state.items.forEach(x => {
+        if (x.kind === 'fulltext') x.checked = false;
+      });
+    }
     for (const u of urls) {
       const role = asKind === 'fulltext' ? 'fulltext' : classifyLink(u, '', '');
       state.items.push({
         id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         url: normalizeWileyPdf(u),
+        fallbackUrls: [],
         fileName: guessFileName(u, ''),
         label: guessFileName(u, u),
         kind: asKind === 'fulltext' ? 'fulltext' : 'supplement',
@@ -938,6 +1343,43 @@
       });
     }
     state.listFolded = false;
+    return true;
+  }
+
+  async function addLocalFiles(fileList) {
+    const files = Array.from(fileList || []).filter(f => f && f.size > 0);
+    if (!files.length) return false;
+    let assignedMain = !!(state.matched && state.matched.hasMainPdf)
+      || state.items.some(x => x.kind === 'fulltext' && x.localBytes && x.checked);
+
+    for (const f of files) {
+      const buf = await f.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      const role = classifyLink(f.name, f.name, '');
+      const looksSuppName = /(supp|mmc\d|moesm|table|appendix|peer|review)/i.test(f.name);
+      const asMain = !assignedMain && /\.pdf$/i.test(f.name) && role !== 'peer_review' && !looksSuppName;
+      if (asMain) {
+        assignedMain = true;
+        state.items.forEach(x => {
+          if (x.kind === 'fulltext' && !x.localBytes) x.checked = false;
+        });
+      }
+      state.items.push({
+        id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        url: '',
+        fallbackUrls: [],
+        localBytes: bytes,
+        fileName: f.name,
+        label: `${f.name} (本地)`,
+        kind: asMain ? 'fulltext' : 'supplement',
+        roleHint: asMain ? 'fulltext' : role,
+        note: '',
+        checked: true
+      });
+    }
+    state.listFolded = false;
+    state.statusTone = 'muted';
+    state.statusText = `已载入 ${files.length} 个本地文件，点下方「一键送入 Wisp Study」即可入库。`;
     return true;
   }
 
@@ -1033,7 +1475,7 @@
                 <select id="wisp-lib" ${!state.libraries.length ? 'disabled' : ''}>
                   ${state.libraries.length
                     ? state.libraries.map(l => `<option value="${escapeAttr(l.id)}" ${l.id === state.selectedLibrary ? 'selected' : ''}>${escapeHtml(l.name)} (${l.papers}篇)${l.active ? ' · 当前' : ''}</option>`).join('')
-                    : '<option value="">未连接到 wisp_bridge</option>'}
+                    : `<option value="">${state.bridgeAlive ? '等待连接 Wisp Study (wisp)' : '未连接到 wisp_bridge'}</option>`}
                 </select>
               </div>
               <div class="meta-box">
@@ -1041,7 +1483,11 @@
                 <div style="margin-top:2px;color:#78716c;">
                   ${state.meta.doi ? `DOI: ${escapeHtml(state.meta.doi)}` : state.meta.pmid ? `PMID: ${escapeHtml(state.meta.pmid)}` : '无 DOI / PMID'}
                   · ${state.matched
-                    ? `<span style="color:#1d6b46;font-weight:500;">已在库中（${(state.matched.files || []).length} 个文件）</span>`
+                    ? (state.matched.inTrash
+                        ? `<span style="color:#b91c1c;font-weight:500;">已在回收站中（请先恢复）</span>`
+                        : state.matched.inInbox
+                          ? `<span style="color:#b45309;font-weight:500;">已在「筛选」中（${(state.matched.files || []).length} 个文件）</span>`
+                          : `<span style="color:#1d6b46;font-weight:500;">已在库中（${(state.matched.files || []).length} 个文件）</span>`)
                     : '<span>库中尚无，将新建</span>'}
                 </div>
               </div>
@@ -1069,9 +1515,11 @@
                 </div>
               ` : ''}
               <div class="add-box">
-                <input type="text" id="wisp-custom-url" placeholder="粘贴或拖入正文/附件链接…" />
+                <input type="text" id="wisp-custom-url" placeholder="粘贴链接，或将已下载文件拖入面板…" />
                 <button class="btn" id="wisp-add-att" title="作为补充材料/同行评议加入">+附件</button>
                 <button class="btn" id="wisp-add-main" title="作为正文 PDF 加入">+正文</button>
+                <button class="btn" id="wisp-pick-file" title="选择本机已下载的 PDF / 补充表直接入库">📂</button>
+                <input type="file" id="wisp-file-input" multiple accept=".pdf,.xlsx,.xlsm,.csv,.tsv,.docx,.pptx,.zip,.gz,.txt,.md" style="display:none;" />
               </div>
               ${state.statusText ? `<div class="status">${escapeHtml(state.statusText)}</div>` : ''}
               <button class="btn btn-primary" id="wisp-send" ${state.busy || !state.online ? 'disabled' : ''}>
@@ -1160,12 +1608,25 @@
     const customIn = shadow.getElementById('wisp-custom-url');
     const addAtt = shadow.getElementById('wisp-add-att');
     const addMain = shadow.getElementById('wisp-add-main');
+    const pickFileBtn = shadow.getElementById('wisp-pick-file');
+    const fileInput = shadow.getElementById('wisp-file-input');
     if (addAtt && customIn) addAtt.onclick = () => { if (addCustomUrl(customIn.value, 'supplement')) render(); };
     if (addMain && customIn) addMain.onclick = () => { if (addCustomUrl(customIn.value, 'fulltext')) render(); };
+    if (pickFileBtn && fileInput) {
+      pickFileBtn.onclick = () => fileInput.click();
+      fileInput.onchange = async e => {
+        if (await addLocalFiles(e.target.files)) render();
+      };
+    }
     const dropzone = shadow.getElementById('wisp-dropzone');
     if (dropzone) {
       dropzone.ondragover = e => { e.preventDefault(); };
-      dropzone.ondrop = e => {
+      dropzone.ondrop = async e => {
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          e.preventDefault();
+          if (await addLocalFiles(e.dataTransfer.files)) render();
+          return;
+        }
         const uri = e.dataTransfer && (e.dataTransfer.getData('text/uri-list') || e.dataTransfer.getData('text/plain'));
         if (uri && /^https?:\/\//i.test(uri.trim())) {
           e.preventDefault();

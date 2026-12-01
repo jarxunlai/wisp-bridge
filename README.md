@@ -11,16 +11,16 @@
 
 ## 核心特性
 
-- **对 Wisp Study 零侵入**：完全独立运行，不修改 Wisp Study 任何一行源码，不影响官方客户端后续自动升级。
+- **对 Wisp Study 零侵入、零内部库耦合**：完全独立运行，不修改 Wisp Study 源码、不直接读写 `wisp-paper.sqlite` / `settings.json`，仅通过 Wisp Study 官方扩展约定（`cli.json` + `wisp mcp` `contract: 1`）通信，永远兼容客户端后续升级。
 - **一键抓取四类核心材料**：
   - **正文 PDF（`fulltext`）**：自动解包 ScienceDirect（`sciencedirectassets.com` 签名流）、Wiley（`/epdf/` → `/pdfdirect/`）等 HTML 阅读器外壳页；
-  - **同行评议（Peer Review）**：根据链接上下文与 PDF 首页文本自动识别审稿意见与作者回复信，写入 `同行评议 · <出版商> · <说明>` 备注；
+  - **同行评议（Peer Review）**：根据链接上下文与 PDF 首页流文本轻量嗅探自动识别审稿意见与作者回复信，写入 `同行评议 · <出版商> · <说明>` 备注；
   - **补充表格（Supplementary Tables）**：原生校验 `.xlsx` / `.xlsm` / `.csv` / `.tsv` 结构并自动标注 `补充表格 · ...`；
   - **补充材料（Supplements）**：自动合并 BMJ / HighWire 等平台的同源双链接，过滤参考文献与网页插图噪声。
-- **直接对接 AI 忠于原文问答**：入库时直接调用 `wisp_core` 完成 PDF 逐页文本提取（写入 `fulltext_pages`），正文与补充材料均可直接参与 Wisp Study 的 AI 提问与引文核验。
+- **直接对接 AI 忠于原文问答**：入库时经官方 `wisp add_files` 自动完成正文与所有补充材料 / 同行评议 PDF 的逐页文本提取，切回 Wisp Study 窗口即自动刷新并参与 AI 提问与引文核验。
 - **智能匹配与多文献库支持**：
-  - 自动读取 Wisp Study 配置文件定位你的自定义数据目录与当前激活文献库，并支持在网页浮窗下拉框中随时切换目标库；
-  - 按规范化 DOI、PMID 或标题自动匹配库内已有文献，对**已入库的正文与附件自动标记 `✓已存` 并默认取消勾选**；若库中尚无该篇，自动拉取 Crossref / PubMed 元数据新建条目并挂载文件。
+  - 通过 `cli.json` 自动定位本机 `wisp` 并读取当前打开的文献库（`openLibrary`），支持在网页浮窗下拉框中随时切换目标库；
+  - 按规范化 DOI、PMID 或标题自动匹配库内已有文献（含「筛选」队列与回收站状态提示），对**已入库的正文与附件自动标记 `✓已存` 并默认取消勾选**；若库中尚无该篇，自动调用 `add_paper` 拉取 Crossref / PubMed 元数据新建条目并原子挂载全部文件。
 - **极简可拖拽贴边浮窗**：默认折叠为 `36×36px` 半透明小圆标 `W`，支持全屏自由拖拽、拖至左右边缘**吸边半隐身**、`Esc` 一键折叠与候选列表单独收起，绝不遮挡阅读视野。
 - **抗频控退避与可视化诊断日志**：内置多文件礼貌间隔、标签页内 `HTTP 403 / 429 / 5xx` 指数退避自动重试、严格文件魔数校验（拦截伪装成 `.pdf` 的 HTML 报错/验证页），并提供 `http://127.0.0.1:19421/logs` 可视化诊断面板与本地 `bridge.log` / `bridge.jsonl` 双格式日志。
 
@@ -32,8 +32,8 @@
 flowchart LR
     A["浏览器已认证期刊页面"] -->|"1. 扫描正文 / 审稿意见 / 补充表"| B["Tampermonkey 脚本 (wisp-study-bridge.user.js)"]
     B -->|"2. 标签页 window.fetch 复用合法会话"| C["127.0.0.1:19421 (X-Wisp-Bridge 鉴权)"]
-    C -->|"3. 魔数校验 + DOI/PMID/标题匹配"| D["本地接收端 (wisp_bridge)"]
-    D -->|"4. wisp_core 落盘 + PDF 逐页索引"| E["Wisp Study 文献库 (SQLite & papers/)"]
+    C -->|"3. 魔数校验 + 首页审稿嗅探"| D["本地接收端 (wisp_bridge)"]
+    D -->|"4. wisp mcp (contract v1: find/add_paper/add_files)"| E["Wisp Study 文献库 (切回窗口自动刷新)"]
 ```
 
 > **安全与合规说明**
@@ -61,7 +61,7 @@ flowchart LR
 
 3. 本地服务自检（必须验证通过）：
    - 验证不带请求头访问 `http://127.0.0.1:19421/status` 返回 `HTTP 403`；
-   - 验证携带请求头 `X-Wisp-Bridge: wisp-local-v1` 访问 `http://127.0.0.1:19421/status` 返回 `"ok": true`，并向我汇报识别到的 Wisp Study 数据目录（`dataRoot`）和文献库列表（`libraries`）。
+   - 验证携带请求头 `X-Wisp-Bridge: wisp-local-v1` 访问 `http://127.0.0.1:19421/status` 返回 `"ok": true`，并向我汇报识别到的 `wisp` 路径与版本（`wispPath` / `wispVersion` / `contract`）以及文献库列表（`libraries`）。
 
 4. 浏览器 Tampermonkey 脚本安装 / 更新：
    - 如果你有浏览器操作工具：请在浏览器中打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js`（或 `https://raw.githubusercontent.com/jarxunlai/wisp-bridge/main/wisp-study-bridge.user.js`），协助触发或点击 Tampermonkey 的「安装 / 重新安装 / 更新」按钮；若浏览器尚未安装 Tampermonkey，或 Edge / Chrome 尚未在扩展管理页开启 Tampermonkey 的「允许用户脚本（Allow User Scripts）/ 开发人员模式」，请明确提示我开启。
@@ -134,12 +134,13 @@ cargo build --release --locked
 
 ## 常见问题与实用技巧
 
-### 1. 写入成功后，如何让已经打开的 Wisp Study 界面立即显示新文件？
-Wisp Study 桌面端打开文献库后会将列表缓存在内存中，未对 SQLite 文件设置实时监听。**无需重启 Wisp Study**，任选其一即可 **0.1 秒刷新**：
-- **原地秒刷（推荐）**：在当前文献详情页标题下方点一下 **`未读 / 已读`**（或 **`☆ 收藏`**），会触发底层 `lib.reload()` 从 SQLite 重新加载整库最新文件；
-- **切库刷新**：按快捷键 **`Ctrl+Shift+H`**（或点左上角 `← 所有文献库`）再点回当前库。
+### 1. 写入成功后，已经打开的 Wisp Study 界面需要手动刷新吗？
+在 **Wisp Study v0.26.0+** 中**无需任何手动操作**：当你从浏览器切回 Wisp Study 桌面窗口时，客户端会自动检测文献库变更并立即显示新文献和附件。
 
-### 2. 个别文件拉取失败如何排查？
+### 2. 提示「尚未生成 cli.json」或「检测到旧版 Wisp Study」怎么办？
+`wisp_bridge v0.4.0+` 通过 Wisp Study 官方扩展约定（`contract: 1`）写入文献库。请将 Wisp Study 升级至 **v0.26.0 或更高版本**并启动一次桌面端（会自动在配置目录生成 `cli.json`）；若是自定义编译环境，也可通过 `--wisp <path>` 或环境变量 `WISP_BIN` 指定 `wisp` 可执行文件路径。
+
+### 3. 个别文件拉取失败如何排查？
 点击网页浮窗右上角的 **`📋`** 按钮（或访问 `http://127.0.0.1:19421/logs`），即可查看每次拉取的请求链路、HTTP 状态码、重试次数、`Content-Type` 以及异常响应首部预览；本地同时落盘于 `logs/bridge.log` 与 `logs/bridge.jsonl`。
 
 ---
@@ -148,10 +149,10 @@ Wisp Study 桌面端打开文献库后会将列表缓存在内存中，未对 SQ
 
 ```text
 wisp-bridge/
-├── Cargo.toml                  # 独立 Rust 包配置（钉死 Wisp Study 正式版发布 tag）
-├── Cargo.lock                  # 锁定完整依赖树，避免拉取上游未发布分支改动
+├── Cargo.toml                  # 纯 Rust 轻量包配置（零上游内部库依赖）
+├── Cargo.lock                  # 锁定完整依赖树，保证可复现构建
 ├── src/
-│   └── main.rs                 # 本地 HTTP 接收端、魔数校验、自动备注推断、日志面板与单元测试
+│   └── main.rs                 # 本地 HTTP 接收端、wisp mcp 连接池、魔数校验、审稿嗅探与端到端测试
 ├── wisp-study-bridge.user.js   # Tampermonkey 浏览器端脚本（Shadow DOM 可拖拽贴边浮窗）
 ├── start-background.vbs        # Windows 无窗口静默启动器
 ├── install-autostart.ps1       # Windows 开机自启安装 / 卸载脚本

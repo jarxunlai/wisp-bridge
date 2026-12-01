@@ -12,7 +12,7 @@
 ## 产品边界与依赖约束
 
 - 本项目保持「Tampermonkey 油猴脚本（`wisp-study-bridge.user.js`）+ 本地 `127.0.0.1:19421` 轻量接收端（`src/main.rs`）」的零侵入伴侣架构。
-- **严禁依赖 `WispStudy` 的 `main` 分支**：在切换至 `wisp` 官方外部子命令（`find_paper` / `add_paper` / `add_file`，见 Issue `#1`）之前，`Cargo.toml` 中的 `wisp_core` / `wisp_net` 必须钉死在已发布的正式版 `tag`（当前为 `v0.24.0`）并提交 `Cargo.lock`，防止未发布的数据库迁移逻辑污染用户正式版 SQLite 文献库。
+- **严禁直接读写 SQLite 或重新引入 `wisp_core` / `wisp_net`**：自 `v0.4.0` 起统一通过 Wisp Study 官方扩展约定（`cli.json` 发现 + `wisp mcp` `contract: 1` 的 `list_libraries` / `find_paper` / `add_paper` / `add_files`）交互，不直接打开 `wisp-paper.sqlite`、`session.json` 或 `settings.json`，并在 Windows 下对子进程强制附带 `CREATE_NO_WINDOW` 与空闲超时自动释放。
 
 ## 构建、测试与发版
 
