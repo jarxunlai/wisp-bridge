@@ -132,21 +132,26 @@ fn handle_connection(mut stream: TcpStream, lock: &Mutex<()>, quiet: bool) -> Re
 
     // Serve the userscript itself over loopback for 1-click Tampermonkey installation & updates.
     if req.method == "GET" && path == "/wisp-study-bridge.user.js" {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
+        let repo_from_target = exe_dir.as_deref().and_then(|d| d.parent()).and_then(|d| d.parent()).map(|d| d.join("wisp-study-bridge.user.js"));
         let candidates = [
-            std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("wisp-study-bridge.user.js"))),
-            Some(PathBuf::from("downloads/wisp-bridge/wisp-study-bridge.user.js")),
+            exe_dir.map(|d| d.join("wisp-study-bridge.user.js")),
+            repo_from_target,
             Some(PathBuf::from("wisp-study-bridge.user.js")),
         ];
-        if let Some(js) = candidates.into_iter().flatten().find_map(|p| std::fs::read(&p).ok()) {
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                js.len()
-            )?;
-            stream.write_all(&js)?;
-            stream.flush()?;
-            return Ok(());
-        }
+        let js = candidates
+            .into_iter()
+            .flatten()
+            .find_map(|p| std::fs::read(&p).ok())
+            .unwrap_or_else(|| include_bytes!("../wisp-study-bridge.user.js").to_vec());
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            js.len()
+        )?;
+        stream.write_all(&js)?;
+        stream.flush()?;
+        return Ok(());
     }
 
     // Serve local HTML diagnostic log viewer over loopback.
@@ -216,7 +221,7 @@ fn read_http(stream: &mut TcpStream) -> Result<Option<RawHttp>> {
     if reader.read_line(&mut request_line)? == 0 {
         return Ok(None);
     }
-    let mut parts = request_line.trim_end().split_whitespace();
+    let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_ascii_uppercase();
     let target = parts.next().unwrap_or("/").to_string();
     if method.is_empty() {
@@ -308,10 +313,11 @@ fn list_usable_libraries() -> (PathBuf, Session, Vec<LibraryInfo>) {
     let mut libs = libraries::shelved(&root);
     if libs.is_empty() {
         libs = libraries::list(&root);
-    } else if !session.library.is_empty() && !libs.iter().any(|l| l.id == session.library) {
-        if let Some(draft) = libraries::list(&root).into_iter().find(|l| l.id == session.library) {
-            libs.insert(0, draft);
-        }
+    } else if !session.library.is_empty()
+        && !libs.iter().any(|l| l.id == session.library)
+        && let Some(draft) = libraries::list(&root).into_iter().find(|l| l.id == session.library)
+    {
+        libs.insert(0, draft);
     }
     (root, session, libs)
 }
@@ -356,26 +362,27 @@ fn handle_status(params: &HashMap<String, String>) -> Result<Value> {
     let title = params.get("title").map(String::as_str).unwrap_or("");
 
     let mut matched = Value::Null;
-    if let Some(lib) = chosen && let Ok(store) = Store::open(&lib.dir) {
-        if let Some((paper, in_inbox)) = find_matching_paper(&store, doi, pmid, title)? {
-            let files = store.paper_files(&paper.id).unwrap_or_default();
-            let has_main = files.iter().any(|f| f.kind == "fulltext");
-            matched = json!({
-                "id": paper.id,
-                "title": paper.title,
-                "fulltext": paper.fulltext,
-                "inInbox": in_inbox,
-                "hasMainPdf": has_main,
-                "files": files.iter().map(|f| json!({
-                    "id": f.id,
-                    "kind": f.kind,
-                    "title": f.title,
-                    "format": f.format,
-                    "note": f.note,
-                    "sizeBytes": f.size_bytes,
-                })).collect::<Vec<_>>(),
-            });
-        }
+    if let Some(lib) = chosen
+        && let Ok(store) = Store::open(&lib.dir)
+        && let Some((paper, in_inbox)) = find_matching_paper(&store, doi, pmid, title)?
+    {
+        let files = store.paper_files(&paper.id).unwrap_or_default();
+        let has_main = files.iter().any(|f| f.kind == "fulltext");
+        matched = json!({
+            "id": paper.id,
+            "title": paper.title,
+            "fulltext": paper.fulltext,
+            "inInbox": in_inbox,
+            "hasMainPdf": has_main,
+            "files": files.iter().map(|f| json!({
+                "id": f.id,
+                "kind": f.kind,
+                "title": f.title,
+                "format": f.format,
+                "note": f.note,
+                "sizeBytes": f.size_bytes,
+            })).collect::<Vec<_>>(),
+        });
     }
 
     Ok(json!({
@@ -849,7 +856,7 @@ fn logs_dir() -> PathBuf {
     {
         return parent.join("logs");
     }
-    PathBuf::from("downloads/wisp-bridge/logs")
+    PathBuf::from("logs")
 }
 
 fn rotate_if_large(path: &PathBuf, max_bytes: u64) {
@@ -1233,7 +1240,7 @@ mod tests {
         unsafe { std::env::set_var("WISP_STUDY_HOME", &temp_home) };
 
         let lib = libraries::create(&temp_home, "IBD 单细胞", "Crohn disease", "green").unwrap();
-        {
+        let related_id = {
             let mut store = Store::open(&lib.dir).unwrap();
             store
                 .add_paper(Paper {
@@ -1246,7 +1253,17 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-        }
+            let mut related = store
+                .add_paper(Paper {
+                    title: "Background Epithelial Atlas in Ulcerative Colitis".into(),
+                    doi: "10.1053/j.gastro.2024.09.009".into(),
+                    ..Default::default()
+                })
+                .unwrap();
+            related.decide("excluded", "留作背景对照");
+            store.save_paper(&mut related).unwrap();
+            related.id
+        };
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1345,6 +1362,8 @@ mod tests {
         assert_eq!(files[2].note, "补充表格 · Elsevier · Table S1");
         assert_eq!(store.fulltext_pages(&files[0].id).unwrap().unwrap().unwrap().len(), 2);
         assert_eq!(store.fulltext_pages(&files[1].id).unwrap().unwrap().unwrap().len(), 1);
+        // Pinning to released v0.24.0 preserves v0.24.0's 4-decision screening state (`excluded` = 相关) without silent main-branch migration.
+        assert_eq!(store.get_paper(&related_id).unwrap().screening, "excluded");
 
         unsafe { std::env::remove_var("WISP_STUDY_HOME") };
         let _ = std::fs::remove_dir_all(&temp_home);

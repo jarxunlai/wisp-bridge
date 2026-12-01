@@ -1,7 +1,6 @@
 /target/
 /logs/
 /.cargo/
-Cargo.lock
 *.exe
 *.pdb
 *.zip

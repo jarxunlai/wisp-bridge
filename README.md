@@ -57,7 +57,7 @@ flowchart LR
 
 2. 获取并启动本地接收端（监听 `127.0.0.1:19421`）：
    - Windows 优先路径（免编译）：通过 GitHub Releases 下载最新版的 `wisp-bridge-windows-x64.zip`（https://github.com/jarxunlai/wisp-bridge/releases/latest），解压至安装目录；随后为了同时拿齐最新脚本也可同步最新 `main` 分支的 `wisp-study-bridge.user.js`。执行 `powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1` 配置无黑框开机静默自启并立即在后台拉起 `wisp_bridge.exe --quiet`。
-   - macOS / Linux（或本地已装 Rust 且希望直接跟随 `main` 源码构建）：`git clone https://github.com/jarxunlai/wisp-bridge.git`（若已存在则 `git pull --ff-only`），执行 `cargo build --release`，并在后台启动 `wisp_bridge --quiet`。
+   - macOS / Linux（或本地已装 Rust 且希望直接从源码构建）：`git clone https://github.com/jarxunlai/wisp-bridge.git`（若已存在则 `git pull --ff-only`），执行 `cargo build --release --locked`，并在后台启动 `wisp_bridge --quiet`。
 
 3. 本地服务自检（必须验证通过）：
    - 验证不带请求头访问 `http://127.0.0.1:19421/status` 返回 `HTTP 403`；
@@ -73,7 +73,7 @@ flowchart LR
 ```text
 请帮我将本机的 Wisp Bridge 更新到 https://github.com/jarxunlai/wisp-bridge 的最新版本：
 1. 找到本机当前运行的 `wisp_bridge` 所在目录并停止旧进程；
-2. Windows 下拉取最新 GitHub Release 的 `wisp-bridge-windows-x64.zip` 及 `main` 分支最新的 `wisp-study-bridge.user.js` 覆盖更新（或如果是 Git 克隆目录，执行 `git pull --ff-only` 并重新 `cargo build --release` 更新可执行文件）；
+2. Windows 下拉取最新 GitHub Release 的 `wisp-bridge-windows-x64.zip` 及 `main` 分支最新的 `wisp-study-bridge.user.js` 覆盖更新（或如果是 Git 克隆目录，执行 `git pull --ff-only` 并重新 `cargo build --release --locked` 更新可执行文件）；
 3. 重新在后台静默启动 `wisp_bridge --quiet`，校验 `http://127.0.0.1:19421/status`（带头 `X-Wisp-Bridge: wisp-local-v1`）在线后，用浏览器打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js` 让我一键完成油猴脚本升级。
 ```
 
@@ -117,7 +117,7 @@ flowchart LR
 ```bash
 git clone https://github.com/jarxunlai/wisp-bridge.git
 cd wisp-bridge
-cargo build --release
+cargo build --release --locked
 ```
 
 编译产物位于 `target/release/wisp_bridge`（Windows 下为 `wisp_bridge.exe`）：
@@ -148,7 +148,8 @@ Wisp Study 桌面端打开文献库后会将列表缓存在内存中，未对 SQ
 
 ```text
 wisp-bridge/
-├── Cargo.toml                  # 独立 Rust 包配置（自动拉取上游 wisp_core / wisp_net）
+├── Cargo.toml                  # 独立 Rust 包配置（钉死 Wisp Study 正式版发布 tag）
+├── Cargo.lock                  # 锁定完整依赖树，避免拉取上游未发布分支改动
 ├── src/
 │   └── main.rs                 # 本地 HTTP 接收端、魔数校验、自动备注推断、日志面板与单元测试
 ├── wisp-study-bridge.user.js   # Tampermonkey 浏览器端脚本（Shadow DOM 可拖拽贴边浮窗）

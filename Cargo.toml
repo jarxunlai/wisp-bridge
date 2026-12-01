@@ -1,6 +1,6 @@
 [package]
 name = "wisp_bridge"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 description = "Zero-intrusion Tampermonkey + local loopback bridge to ingest publisher PDFs, supplements, tables, and peer-review files from authenticated browser sessions into Wisp Study"
 license = "MIT"
@@ -10,8 +10,8 @@ readme = "README.md"
 [workspace]
 
 [dependencies]
-wisp_core = { git = "https://github.com/xuzhougeng/WispStudy.git", branch = "main" }
-wisp_net = { git = "https://github.com/xuzhougeng/WispStudy.git", branch = "main" }
+wisp_core = { git = "https://github.com/xuzhougeng/WispStudy.git", tag = "v0.24.0" }
+wisp_net = { git = "https://github.com/xuzhougeng/WispStudy.git", tag = "v0.24.0" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
