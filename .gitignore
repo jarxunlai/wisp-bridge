@@ -1,6 +1,8 @@
 /target/
 /logs/
 /.cargo/
+/.worktrees/
+/worktrees/
 *.exe
 *.pdb
 *.zip
