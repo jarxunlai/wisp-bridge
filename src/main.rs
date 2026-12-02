@@ -310,6 +310,14 @@ impl McpPool {
             false
         }
     }
+
+    #[cfg(test)]
+    fn shutdown_now(&self) {
+        let taken = self.inner.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(active) = taken {
+            shutdown_active(active);
+        }
+    }
 }
 
 enum RpcError {
@@ -2423,6 +2431,8 @@ mod tests {
     use flate2::Compression;
     use flate2::write::ZlibEncoder;
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     fn minimal_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut out = Vec::new();
         let mut central = Vec::new();
@@ -2481,8 +2491,13 @@ mod tests {
     }
 
     fn text_pdf(pages: &[&str], flate_compress: bool) -> Vec<u8> {
-        let mut out = b"%PDF-1.4\n".to_vec();
-        for (idx, text) in pages.iter().enumerate() {
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            Vec::new(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        ];
+        let mut kids = Vec::new();
+        for text in pages {
             let lines: Vec<String> = text
                 .lines()
                 .map(|line| format!("({}) Tj T*", line.replace('\\', "\\\\").replace('(', "\\(").replace(')', "\\)")))
@@ -2495,11 +2510,36 @@ mod tests {
             } else {
                 ("", stream_body.into_bytes())
             };
-            out.extend_from_slice(format!("{} 0 obj\n<< /Length {}{dict_extra} >>\nstream\n", idx + 1, payload.len()).as_bytes());
-            out.extend_from_slice(&payload);
-            out.extend_from_slice(b"\nendstream\nendobj\n");
+            let page_obj_num = objects.len() + 1;
+            kids.push(format!("{page_obj_num} 0 R"));
+            objects.push(
+                format!(
+                    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R >> >> /Contents {} 0 R >>",
+                    page_obj_num + 1
+                )
+                .into_bytes(),
+            );
+            let mut stream_obj = format!("<< /Length {}{dict_extra} >>\nstream\n", payload.len()).into_bytes();
+            stream_obj.extend_from_slice(&payload);
+            stream_obj.extend_from_slice(b"\nendstream");
+            objects.push(stream_obj);
         }
-        out.extend_from_slice(b"%%EOF\n");
+        objects[1] = format!("<< /Type /Pages /Kids [{}] /Count {} >>", kids.join(" "), kids.len()).into_bytes();
+
+        let mut out = b"%PDF-1.4\n".to_vec();
+        let mut offsets = Vec::with_capacity(objects.len());
+        for (n, object) in objects.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", n + 1).as_bytes());
+            out.extend_from_slice(object);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).as_bytes());
+        for offset in offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1).as_bytes());
         out
     }
 
@@ -2765,6 +2805,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
 
     #[test]
     fn end_to_end_mcp_contract_discovery_ingest_reconnect_and_idle_release() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let temp_home = std::env::temp_dir().join(format!("wisp-bridge-v040-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_home);
         std::fs::create_dir_all(&temp_home).unwrap();
@@ -2966,6 +3007,268 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
             std::env::remove_var("MOCK_WISP_STATE");
             std::env::remove_var("MOCK_WISP_DIE_ONCE");
             std::env::remove_var("MOCK_WISP_CONTRACT");
+        }
+        mcp.shutdown_now();
+        let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn real_wisp_binary_end_to_end_contract_v1_into_isolated_library() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            std::env::remove_var("WISP_STUDY_HOME");
+        }
+
+        let Ok(real_wisp) = resolve_wisp_binary(None) else {
+            println!("Skipping real wisp contract test: no local wisp installation found.");
+            return;
+        };
+        let Ok(ver_out) = Command::new(&real_wisp.path).arg("version").output() else {
+            println!("Skipping real wisp contract test: failed to invoke wisp version.");
+            return;
+        };
+        let Ok(ver_json) = serde_json::from_slice::<Value>(&ver_out.stdout) else {
+            println!("Skipping real wisp contract test: wisp does not support `version` JSON yet.");
+            return;
+        };
+        if ver_json["contract"].as_u64() != Some(u64::from(SUPPORTED_CONTRACT)) {
+            println!("Skipping real wisp contract test: contract is {:?}.", ver_json["contract"]);
+            return;
+        }
+
+        let temp_home = std::env::temp_dir().join(format!("wisp-bridge-real-wisp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_home);
+        let temp_data = temp_home.join("data");
+        std::fs::create_dir_all(&temp_data).unwrap();
+
+        // Point isolated WISP_STUDY_HOME to temp_data and mirror `cli.json` pointing to the real `wisp` binary.
+        std::fs::write(
+            temp_home.join("settings.json"),
+            serde_json::to_vec_pretty(&json!({ "dataDir": temp_data })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            temp_home.join("cli.json"),
+            serde_json::to_vec_pretty(&json!({
+                "wisp": real_wisp.path,
+                "appVersion": ver_json["appVersion"],
+                "contract": SUPPORTED_CONTRACT
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::set_var("WISP_STUDY_HOME", &temp_home);
+        }
+
+        // Create an isolated library using the real `wisp` CLI.
+        let create_out = Command::new(&real_wisp.path)
+            .args(["create_library", "--name", "IBD 单细胞", "--topic", "Crohn disease", "--color", "green"])
+            .output()
+            .unwrap();
+        assert!(
+            create_out.status.success(),
+            "wisp create_library failed: {}",
+            String::from_utf8_lossy(&create_out.stderr)
+        );
+        let created_lib: Value = serde_json::from_slice(&create_out.stdout).unwrap();
+        let lib_id = created_lib["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mcp = Arc::new(McpPool::new(None, Duration::from_secs(30)));
+        let req_lock = Arc::new(Mutex::new(()));
+        let server_mcp = mcp.clone();
+        let server_lock = req_lock.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(4) {
+                let _ = handle_connection(stream, &server_lock, &server_mcp, true);
+            }
+        });
+
+        // 1. Initial GET /status against real `wisp mcp` (paper not in library yet).
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        write!(
+            s1,
+            "GET /status?doi=10.1053%2Fj.gastro.2025.01.001 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).unwrap();
+        let body1: Value = serde_json::from_str(resp1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body1["ok"], true, "{body1}");
+        assert_eq!(body1["contract"], 1);
+        assert_eq!(body1["defaultLibrary"], lib_id);
+        assert!(body1["matched"].is_null(), "{body1}");
+
+        // 2. POST /ingest creates paper offline + attaches FlateDecode main PDF, FlateDecode Peer Review PDF, XLSX, duplicate XLSX, and blocks fake HTML PDF.
+        let main_pdf = text_pdf(
+            &[
+                "A Myeloid Lineage\nAbstract\nSIRPa+ cells in Crohn disease.",
+                "Results\nAnti-TNF resistance signature.",
+            ],
+            true,
+        );
+        let peer_pdf = text_pdf(&["Peer Review File\nReviewer #1:\nPlease clarify gating strategy."], true);
+        let xlsx = minimal_zip(&[("xl/workbook.xml", b"<workbook/>")]);
+        let fake_html = b"<!DOCTYPE html><html><head><title>Cloudflare Challenge</title></head></html>";
+
+        let payload = serde_json::to_vec(&json!({
+            "libraryId": lib_id,
+            "lookupMetadata": false,
+            "paper": {
+                "title": "A Myeloid Lineage Signifying Anti-tumor Necrosis Factor Resistance in Crohn's Disease",
+                "authors": "Li, Wei; Chen, Yu",
+                "journal": "Gastroenterology",
+                "year": 2025,
+                "doi": "10.1053/j.gastro.2025.01.001",
+                "pmid": "39000001",
+                "url": "https://www.gastrojournal.org/article/S0016-5085(25)00001-1/fulltext",
+                "abstractText": "Single-cell atlas of anti-TNF resistance."
+            },
+            "files": [
+                {
+                    "url": "https://pdf.sciencedirectassets.com/main.pdf",
+                    "fileName": "main.pdf",
+                    "kind": "fulltext",
+                    "dataBase64": encode_b64(&main_pdf)
+                },
+                {
+                    "url": "https://ars.els-cdn.com/content/image/mmc1.pdf",
+                    "fileName": "mmc1.pdf",
+                    "kind": "supplement",
+                    "linkText": "Supplementary Data 1",
+                    "dataBase64": encode_b64(&peer_pdf)
+                },
+                {
+                    "url": "https://ars.els-cdn.com/content/image/mmc2.xlsx",
+                    "fileName": "mmc2.xlsx",
+                    "kind": "supplement",
+                    "roleHint": "table",
+                    "linkText": "Table S1",
+                    "dataBase64": encode_b64(&xlsx)
+                },
+                {
+                    "url": "https://ars.els-cdn.com/content/image/mmc2.xlsx?Signature=second",
+                    "fileName": "mmc2.xlsx",
+                    "kind": "supplement",
+                    "roleHint": "table",
+                    "linkText": "Table S1",
+                    "dataBase64": encode_b64(&xlsx)
+                },
+                {
+                    "url": "https://www.gastrojournal.org/challenge.pdf",
+                    "fileName": "challenge.pdf",
+                    "kind": "supplement",
+                    "dataBase64": encode_b64(fake_html)
+                }
+            ]
+        }))
+        .unwrap();
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        write!(
+            s2,
+            "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        s2.write_all(&payload).unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        let body2: Value = serde_json::from_str(resp2.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body2["ok"], true, "{body2}");
+        assert_eq!(body2["paperAdded"], true, "{body2}");
+        assert_eq!(body2["saved"].as_array().unwrap().len(), 3, "{body2}");
+        assert_eq!(body2["skipped"].as_array().unwrap().len(), 1, "{body2}");
+        assert_eq!(body2["failed"].as_array().unwrap().len(), 1, "{body2}");
+        assert_eq!(body2["saved"][0]["pages"], 2, "{body2}");
+        assert_eq!(body2["saved"][1]["pages"], 1, "{body2}");
+        assert_eq!(body2["saved"][1]["note"], "同行评议 · Elsevier · Supplementary Data 1");
+        assert_eq!(body2["saved"][2]["note"], "补充表格 · Elsevier · Table S1");
+
+        let paper_id = body2["paperId"].as_str().unwrap().to_string();
+        assert!(!body2["saved"][1]["resourceId"].as_str().unwrap_or("").is_empty());
+
+        // 3. Subsequent GET /status finds the stored paper and all 3 files.
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        write!(
+            s3,
+            "GET /status?doi=10.1053%2Fj.gastro.2025.01.001 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).unwrap();
+        let body3: Value = serde_json::from_str(resp3.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body3["matched"]["id"], paper_id);
+        assert_eq!(body3["matched"]["hasMainPdf"], true);
+        assert_eq!(body3["matched"]["fulltext"], "stored");
+        assert_eq!(body3["matched"]["files"].as_array().unwrap().len(), 3);
+
+        // 4. Re-sending another `fulltext` PDF for the same paper skips adding a second main PDF.
+        let second_main = text_pdf(&["Alternate PDF copy"], true);
+        let dup_main_payload = serde_json::to_vec(&json!({
+            "libraryId": lib_id,
+            "lookupMetadata": false,
+            "paper": {
+                "title": "A Myeloid Lineage Signifying Anti-tumor Necrosis Factor Resistance in Crohn's Disease",
+                "doi": "10.1053/j.gastro.2025.01.001"
+            },
+            "files": [{
+                "url": "https://pdf.sciencedirectassets.com/alt.pdf",
+                "fileName": "alt.pdf",
+                "kind": "fulltext",
+                "dataBase64": encode_b64(&second_main)
+            }]
+        }))
+        .unwrap();
+        let mut s4 = TcpStream::connect(addr).unwrap();
+        write!(
+            s4,
+            "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            dup_main_payload.len()
+        )
+        .unwrap();
+        s4.write_all(&dup_main_payload).unwrap();
+        let mut resp4 = String::new();
+        s4.read_to_string(&mut resp4).unwrap();
+        let body4: Value = serde_json::from_str(resp4.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body4["ok"], true, "{body4}");
+        assert_eq!(body4["paperAdded"], false);
+        assert_eq!(body4["saved"].as_array().unwrap().len(), 0);
+        assert_eq!(body4["skipped"].as_array().unwrap().len(), 1);
+
+        // 5. Verify via real `wisp read_fulltext` & `search_fulltext --in all` that both main PDF and Peer Review supplement PDF pages were indexed.
+        let main_ft = Command::new(&real_wisp.path)
+            .args(["read_fulltext", "--library", &lib_id, "--paper-id", &paper_id])
+            .output()
+            .unwrap();
+        let main_ft_json: Value = serde_json::from_slice(&main_ft.stdout).unwrap();
+        assert_eq!(main_ft_json["pages"].as_array().unwrap().len(), 2, "{main_ft_json}");
+
+        let peer_search = Command::new(&real_wisp.path)
+            .args([
+                "search_fulltext",
+                "--library",
+                &lib_id,
+                "--paper-id",
+                &paper_id,
+                "--in",
+                "all",
+                "--query",
+                "gating strategy",
+            ])
+            .output()
+            .unwrap();
+        let peer_search_json: Value = serde_json::from_slice(&peer_search.stdout).unwrap();
+        assert!(
+            !peer_search_json["hits"].as_array().unwrap().is_empty(),
+            "expected Peer Review supplement PDF text to be indexed and searchable via `in: all`: {peer_search_json}"
+        );
+
+        mcp.shutdown_now();
+        unsafe {
+            std::env::remove_var("WISP_STUDY_HOME");
         }
         let _ = std::fs::remove_dir_all(&temp_home);
     }
