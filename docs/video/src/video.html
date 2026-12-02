@@ -1,0 +1,380 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>Wisp Bridge 科普短片</title>
+<style>
+  :root {
+    --bg: #0f1a15; --bg2: #13261d; --ink: #eef6f1; --mute: #9db8a9;
+    --green: #2fae6f; --green2: #1d6b46; --amber: #f2b544; --red: #ef6b5b; --card: #1a2f25; --line: #2c4a3b;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 1920px; height: 1080px; overflow: hidden; background: var(--bg); color: var(--ink);
+    font-family: "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", sans-serif; }
+  #stage { position: relative; width: 1920px; height: 1080px; overflow: hidden;
+    background: radial-gradient(1200px 700px at 70% 20%, #1b3a2b 0%, var(--bg) 60%); }
+  .scene { position: absolute; inset: 0; opacity: 0; }
+  .abs { position: absolute; }
+  .h1 { font-size: 64px; font-weight: 800; letter-spacing: 2px; }
+  .h2 { font-size: 40px; font-weight: 700; }
+  .tag { display: inline-block; padding: 8px 18px; border-radius: 999px; background: rgba(47,174,111,.15);
+    border: 1px solid rgba(47,174,111,.5); color: #9fe3bf; font-size: 26px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 22px; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+  .file { width: 300px; height: 74px; display: flex; align-items: center; gap: 16px; padding: 0 18px; font-size: 24px; }
+  .ext { width: 64px; height: 44px; border-radius: 10px; display: grid; place-items: center; font-size: 18px; font-weight: 800; color: #10201a; }
+  .pdf { background: #ff8a7a; } .xls { background: #7fe0a4; } .csv { background: #f5cf6b; } .rev { background: #9cc1ff; }
+  .node { width: 320px; height: 230px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; }
+  .node .ic { font-size: 70px; } .node .nm { font-size: 30px; font-weight: 700; } .node .sub { font-size: 21px; color: var(--mute); font-family: Consolas, monospace; }
+  .arrow { height: 6px; background: linear-gradient(90deg, var(--line), var(--green)); border-radius: 3px; }
+  .term { width: 1000px; height: 560px; background: #0b100e; border-radius: 18px; border: 1px solid #2a3a33; overflow: hidden; }
+  .term .bar { height: 46px; background: #1b2420; display: flex; align-items: center; gap: 10px; padding: 0 18px; font-size: 20px; color: var(--mute); }
+  .dot { width: 14px; height: 14px; border-radius: 50%; }
+  .term pre { padding: 24px 28px; font-family: "Cascadia Mono", Consolas, monospace; font-size: 25px; line-height: 1.7; color: #cfe9db; white-space: pre-wrap; }
+  .ok { color: #64e09a; } .dim { color: #7e968a; } .warn { color: var(--amber); }
+  .btn { display: inline-block; padding: 14px 34px; border-radius: 12px; font-size: 28px; font-weight: 700; }
+  .shotframe { position: absolute; border-radius: 18px; overflow: hidden; background: #fff; box-shadow: 0 30px 80px rgba(0,0,0,.5); border: 1px solid #3a5547; }
+  .shotframe .chrome { height: 40px; background: #e9eeeb; display: flex; align-items: center; gap: 8px; padding: 0 16px; }
+  .shotframe .view { position: absolute; top: 40px; left: 0; right: 0; bottom: 0; overflow: hidden; background: #f4f6f5; }
+  .shotframe img { position: absolute; transform-origin: 0 0; }
+  .placeholder { position: absolute; inset: 0; display: grid; place-items: center; color: #6b7f75; font-size: 34px;
+    background: repeating-linear-gradient(45deg, #eef2f0, #eef2f0 24px, #e4eae7 24px, #e4eae7 48px); }
+  .hl { position: absolute; border: 5px solid var(--amber); border-radius: 14px; box-shadow: 0 0 0 4px rgba(242,181,68,.35), 0 0 30px rgba(242,181,68,.6); }
+  .caption { position: absolute; left: 0; right: 0; bottom: 56px; text-align: center; }
+  .caption span { display: inline-block; max-width: 1500px; padding: 12px 30px; border-radius: 14px; background: rgba(5,12,9,.72);
+    font-size: 40px; font-weight: 600; line-height: 1.35; color: #fff; text-shadow: 0 2px 6px rgba(0,0,0,.6); }
+  .check { font-size: 32px; display: flex; align-items: center; gap: 18px; }
+  .box { width: 40px; height: 40px; border-radius: 10px; border: 3px solid var(--green); display: grid; place-items: center; font-weight: 900; color: var(--green); }
+  .cursor { position: absolute; width: 34px; height: 34px; z-index: 50; }
+  .wlogo { width: 120px; height: 120px; border-radius: 50%; background: var(--green2); display: grid; place-items: center;
+    font-size: 64px; font-weight: 900; color: #fff; border: 4px solid #4fd08f; }
+  .progress { position: absolute; left: 0; bottom: 0; height: 6px; background: var(--green); }
+</style>
+</head>
+<body>
+<div id="stage">
+
+  <!-- S1 hook -->
+  <section class="scene" id="s1-hook">
+    <div class="abs h1" style="left:120px;top:110px" id="s1-title">内网读文献的日常 😩</div>
+    <div class="abs card" style="left:120px;top:250px;width:760px;height:640px;padding:30px" id="s1-dl">
+      <div style="font-size:28px;color:var(--mute);margin-bottom:22px">📁 下载</div>
+    </div>
+    <div class="abs card" style="left:1180px;top:330px;width:560px;height:480px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:24px" id="s1-lib">
+      <div style="font-size:110px">📚</div>
+      <div class="h2">文献库</div>
+      <div style="font-size:30px;color:var(--amber)" id="s1-count">手动导入 0 次</div>
+    </div>
+    <div class="abs" style="left:900px;top:540px;font-size:80px" id="s1-arrow">➜</div>
+  </section>
+
+  <!-- S2 intro -->
+  <section class="scene" id="s2-intro">
+    <div class="abs" style="left:0;right:0;top:150px;text-align:center" id="s2-title">
+      <div style="display:inline-flex;align-items:center;gap:36px">
+        <div class="wlogo">W</div>
+        <div style="text-align:left"><div style="font-size:96px;font-weight:900;letter-spacing:2px">Wisp Bridge</div>
+        <div style="font-size:36px;color:var(--mute);margin-top:6px">内网全文与补充材料 · 一键入库助手</div></div>
+      </div>
+    </div>
+    <div class="abs card node" style="left:330px;top:560px" id="s2-a"><div class="ic">🐒</div><div class="nm">油猴脚本</div><div class="sub">在期刊页识别材料</div></div>
+    <div class="abs" style="left:690px;top:640px;font-size:72px;color:var(--green)" id="s2-plus">＋</div>
+    <div class="abs card node" style="left:800px;top:560px" id="s2-b"><div class="ic">⚙️</div><div class="nm">本地小程序</div><div class="sub">接收 · 校验 · 入库</div></div>
+    <div class="abs" style="left:1160px;top:640px;font-size:72px;color:var(--green)" id="s2-eq">➜</div>
+    <div class="abs card node" style="left:1290px;top:560px;border-color:var(--green)" id="s2-c"><div class="ic">📚</div><div class="nm">Wisp Study</div><div class="sub">你的文献库</div></div>
+  </section>
+
+  <!-- S3 how -->
+  <section class="scene" id="s3-how">
+    <div class="abs h1" style="left:120px;top:100px">工作原理</div>
+    <div class="abs card node" style="left:100px;top:330px" id="n1"><div class="ic">🌐</div><div class="nm">已登录的期刊页</div><div class="sub">合法会话</div></div>
+    <div class="abs card node" style="left:560px;top:330px" id="n2"><div class="ic">🐒</div><div class="nm">油猴脚本</div><div class="sub">扫描并抓取</div></div>
+    <div class="abs card node" style="left:1020px;top:330px" id="n3"><div class="ic">🛡️</div><div class="nm">本地接收端</div><div class="sub">127.0.0.1:19421</div></div>
+    <div class="abs card node" style="left:1480px;top:330px" id="n4"><div class="ic">📚</div><div class="nm">Wisp Study</div><div class="sub">官方扩展接口</div></div>
+    <div class="abs arrow" style="left:420px;top:442px;width:140px" id="a1"></div>
+    <div class="abs arrow" style="left:880px;top:442px;width:140px" id="a2"></div>
+    <div class="abs arrow" style="left:1340px;top:442px;width:140px" id="a3"></div>
+    <div class="abs" style="font-size:46px" id="packet">📄</div>
+    <div class="abs" style="left:100px;top:640px;display:flex;gap:22px;flex-wrap:wrap;width:1720px" id="s3-tags">
+      <span class="tag">✔ 复用浏览器已登录会话</span><span class="tag">✔ 只监听本机回环地址</span>
+      <span class="tag">✔ 文件魔数校验，拦截伪 PDF</span><span class="tag">✔ 官方扩展约定 contract v1</span>
+    </div>
+    <div class="abs" style="left:100px;top:750px;display:flex;gap:22px" id="s3-safe">
+      <span class="tag" style="background:rgba(242,181,68,.14);border-color:rgba(242,181,68,.6);color:#ffd88a">🚫 不破解付费墙</span>
+      <span class="tag" style="background:rgba(242,181,68,.14);border-color:rgba(242,181,68,.6);color:#ffd88a">🧩 不改 Wisp Study 一行代码</span>
+    </div>
+  </section>
+
+  <!-- S4 install -->
+  <section class="scene" id="s4-install">
+    <div class="abs h1" style="left:120px;top:90px">安装：交给 AI 助手</div>
+    <div class="abs card" style="left:120px;top:220px;width:600px;padding:34px;display:flex;flex-direction:column;gap:26px" id="s4-pre">
+      <div style="font-size:26px;color:var(--mute)">先准备好</div>
+      <div class="check"><div class="box" id="c1">✓</div>Wisp Study 0.26 及以上</div>
+      <div class="check"><div class="box" id="c2">✓</div>浏览器装好 Tampermonkey</div>
+      <div class="check"><div class="box" id="c3">✓</div>开启「允许用户脚本」</div>
+    </div>
+    <div class="abs card" style="left:120px;top:640px;width:600px;padding:28px" id="s4-readme">
+      <div style="font-size:24px;color:var(--mute)">README · 🤖 一键安装 Prompt</div>
+      <div style="font-size:22px;margin:14px 0 18px;color:#cfe9db;font-family:Consolas,monospace;line-height:1.5">请帮我在本机安装或更新开源项目 Wisp Bridge（github.com/jarxunlai/wisp-bridge），并完成端到端联调验证…</div>
+      <span class="btn" style="background:var(--green);color:#06140d" id="s4-copy">📋 复制</span>
+    </div>
+    <div class="abs term" style="left:800px;top:220px" id="s4-term">
+      <div class="bar"><span class="dot" style="background:#ff6b5b"></span><span class="dot" style="background:#f5c04a"></span><span class="dot" style="background:#5bd38a"></span>&nbsp; AI 编程助手（Claude Code / Codex …）</div>
+      <pre id="s4-log"></pre>
+    </div>
+    <div class="abs card" style="left:1180px;top:630px;width:600px;padding:30px;background:#fff;color:#222" id="s4-tm">
+      <div style="font-size:24px;color:#666">Tampermonkey · 安装用户脚本</div>
+      <div style="font-size:34px;font-weight:800;margin:10px 0 6px">Wisp Study Bridge</div>
+      <div style="font-size:22px;color:#777;margin-bottom:24px">版本 0.4.0 · 来自 127.0.0.1:19421</div>
+      <span class="btn" style="background:#1f7aec;color:#fff" id="s4-install-btn">安装</span>
+      <span class="btn" style="background:#eee;color:#555;margin-left:14px">取消</span>
+    </div>
+    <svg class="cursor" id="s4-cursor" viewBox="0 0 24 24"><path d="M3 2l7 19 2.5-7.5L20 11z" fill="#fff" stroke="#000" stroke-width="1.5"/></svg>
+  </section>
+
+  <!-- S5 use -->
+  <section class="scene" id="s5-use">
+    <div class="abs h2" style="left:120px;top:62px" id="s5-head">使用：一键送入文献库</div>
+    <div class="shotframe" style="left:120px;top:140px;width:1680px;height:780px" id="s5-frame">
+      <div class="chrome"><span class="dot" style="background:#ff6b5b"></span><span class="dot" style="background:#f5c04a"></span><span class="dot" style="background:#5bd38a"></span></div>
+      <div class="view" id="s5-view"></div>
+    </div>
+  </section>
+
+  <!-- S6 result -->
+  <section class="scene" id="s6-result">
+    <div class="abs h2" style="left:120px;top:62px" id="s6-head">回到文献库：全文 + 附件都已就位</div>
+    <div class="shotframe" style="left:120px;top:140px;width:1680px;height:780px" id="s6-frame">
+      <div class="chrome"><span class="dot" style="background:#ff6b5b"></span><span class="dot" style="background:#f5c04a"></span><span class="dot" style="background:#5bd38a"></span></div>
+      <div class="view" id="s6-view"></div>
+    </div>
+  </section>
+
+  <!-- S7 outro -->
+  <section class="scene" id="s7-outro">
+    <div class="abs" style="left:0;right:0;top:250px;text-align:center">
+      <div style="display:inline-flex;align-items:center;gap:36px"><div class="wlogo">W</div><div style="font-size:100px;font-weight:900">Wisp Bridge</div></div>
+      <div style="margin-top:46px;display:flex;gap:22px;justify-content:center"><span class="tag">开源免费</span><span class="tag">MIT 许可</span><span class="tag">Windows / macOS / Linux</span></div>
+      <div style="margin-top:56px;font-size:46px;font-family:Consolas,monospace;color:#bff0d4" id="s7-url">github.com/jarxunlai/wisp-bridge</div>
+    </div>
+  </section>
+
+  <div class="caption"><span id="cap"></span></div>
+  <div class="progress" id="prog"></div>
+</div>
+
+<script>
+// ---- data injected by render script (falls back to fetch for preview) ----
+window.TIMELINE = window.TIMELINE || null;
+// Screenshot slots: src relative to this file; fx/fy/fw/fh = focus box as fraction of image; hl = highlight box fractions.
+window.SHOTS = window.SHOTS || {
+  s5: [ { src: 'shots/01-page.png', label: '期刊页面 · 右下角 W 小圆标', focus: [0.60, 0.60, 0.32, 0.32], hl: [[0.86, 0.838, 0.034, 0.054, 1.6]] },
+        { src: 'shots/02-panel.png', label: '展开面板 · 自动识别正文 / 补充表 / 审稿意见', focus: [0.735, 0.53, 0.155, 0.36],
+          hl: [[0.743, 0.674, 0.131, 0.145, 1.4], [0.743, 0.846, 0.136, 0.036, 4.2]] },
+        { src: 'shots/03-sent.png', label: '送入完成：已在库中，逐个标记 ✓已存', focus: [0.735, 0.515, 0.155, 0.375], hl: [[0.745, 0.617, 0.135, 0.034, 1.0], [0.855, 0.674, 0.026, 0.11, 1.8]] } ],
+  s6: [ { src: 'shots/04-wisp.png', label: 'Wisp Study 中的新条目与附件', hl: [[0.17, 0.188, 0.54, 0.066, 0.8], [0.722, 0.272, 0.262, 0.622, 1.8], [0.786, 0.152, 0.05, 0.038, 4.4]] },
+        { src: 'shots/05-logs.png', label: '本地诊断日志页 /logs', hl: [[0.025, 0.44, 0.97, 0.47, 1.2]] } ],
+};
+
+const clamp = (x, a = 0, b = 1) => Math.max(a, Math.min(b, x));
+const ease = (x) => { x = clamp(x); return x < .5 ? 4 * x * x * x : 1 - Math.pow(-2 * x + 2, 3) / 2; };
+const back = (x) => { x = clamp(x); const c1 = 1.70158, c3 = c1 + 1; return 1 + c3 * Math.pow(x - 1, 3) + c1 * Math.pow(x - 1, 2); };
+const ramp = (t, a, d = .5) => ease((t - a) / d);
+const $ = (id) => document.getElementById(id);
+const set = (el, o = 1, x = 0, y = 0, s = 1) => { el.style.opacity = o; el.style.transform = `translate(${x}px,${y}px) scale(${s})`; };
+
+let SC = [], TOTAL = 0;
+function buildTimeline(tl) {
+  const ids = [...new Set(tl.map((l) => l.scene))];
+  SC = ids.map((id, i) => {
+    const ls = tl.filter((l) => l.scene === id);
+    const start = i === 0 ? 0 : ls[0].start - 0.3;
+    return { id, start, lines: ls.map((l) => ({ ...l, rel: l.start - start })) };
+  });
+  const last = tl[tl.length - 1];
+  TOTAL = last.start + last.sec + 2.5;
+  SC.forEach((s, i) => (s.end = i + 1 < SC.length ? SC[i + 1].start : TOTAL));
+  window.TOTAL = TOTAL;
+}
+
+// ---- S1 ----
+const S1_FILES = [['pdf', 'PDF', '正文.pdf'], ['xls', 'XLSX', 'Table_S1.xlsx'], ['rev', 'PDF', 'Peer_Review_File.pdf'],
+  ['csv', 'CSV', 'Source_Data.csv'], ['xls', 'XLSX', 'Supplementary_Data_2.xlsx'], ['pdf', 'PDF', 'Supplementary_Info.pdf']];
+(function initS1() {
+  const dl = $('s1-dl');
+  S1_FILES.forEach(([c, e, n], i) => {
+    const d = document.createElement('div');
+    d.className = 'card file abs'; d.id = 's1f' + i;
+    d.style.left = (30 + (i % 2) * 360) + 'px'; d.style.top = (90 + Math.floor(i / 2) * 110) + 'px'; d.style.width = '340px';
+    d.innerHTML = `<div class="ext ${c}">${e}</div><div style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${n}</div>`;
+    dl.appendChild(d);
+  });
+  const mf = document.createElement('div'); mf.className = 'card file abs'; mf.id = 's1-moving';
+  mf.innerHTML = '<div class="ext pdf">PDF</div><div>正文.pdf</div>'; $('s1-hook').appendChild(mf);
+})();
+function s1(t, d) {
+  set($('s1-title'), ramp(t, 0), 0, (1 - ramp(t, 0)) * 30);
+  set($('s1-dl'), ramp(t, .2)); set($('s1-lib'), ramp(t, .6)); set($('s1-arrow'), ramp(t, 1));
+  S1_FILES.forEach((_, i) => { const a = .6 + i * .45; set($('s1f' + i), ramp(t, a, .35), 0, (1 - back((t - a) / .45)) * -60); });
+  // repeated manual drags from download to library
+  const cyc = 1.1, t0 = 4.2, k = Math.max(0, t - t0), n = Math.floor(k / cyc), p = (k % cyc) / cyc;
+  const mf = $('s1-moving');
+  if (t < t0) { mf.style.opacity = 0; } else {
+    const fi = n % 6, sx = 150 + (fi % 2) * 360, sy = 340 + Math.floor(fi / 2) * 110, ex = 1300, ey = 560, e = ease(p * 1.3);
+    mf.style.left = '0px'; mf.style.top = '0px';
+    set(mf, p < .8 ? 1 : (1 - (p - .8) / .2), sx + (ex - sx) * e, sy + (ey - sy) * e - Math.sin(e * Math.PI) * 120, 1 - .3 * e);
+    const names = ['正文.pdf', 'Table_S1.xlsx', 'Peer_Review_File.pdf', 'Source_Data.csv', 'Supplementary_Data_2.xlsx', 'Supplementary_Info.pdf'];
+    mf.children[1].textContent = names[n % names.length]; const [fc, fe] = S1_FILES[n % 6]; mf.children[0].className = 'ext ' + fc; mf.children[0].textContent = fe;
+  }
+  $('s1-count').textContent = `手动导入 ${t < t0 ? 0 : n + (p > .8 ? 1 : 0)} 次`;
+  $('s1-lib').style.borderColor = t > t0 && p > .75 ? 'var(--amber)' : 'var(--line)';
+}
+
+// ---- S2 ----
+function s2(t, d, L) {
+  set($('s2-title'), ramp(t, .1), 0, (1 - ramp(t, .1)) * 40, .9 + .1 * ramp(t, .1));
+  const a = L[1] ? L[1].rel : 3;
+  set($('s2-a'), ramp(t, a, .5), (1 - ramp(t, a)) * -200);
+  set($('s2-plus'), ramp(t, a + .7, .4));
+  set($('s2-b'), ramp(t, a + 1.1, .5), (1 - ramp(t, a + 1.1)) * 200);
+  const c = L[2] ? L[2].rel : 7;
+  set($('s2-eq'), ramp(t, c, .4)); set($('s2-c'), ramp(t, c + .3, .5), 0, 0, .8 + .2 * back((t - c - .3) / .6));
+  $('s2-c').style.boxShadow = t > c + .8 ? `0 0 ${30 + 20 * Math.sin(t * 4)}px rgba(47,174,111,.6)` : '';
+}
+
+// ---- S3 ----
+function s3(t, d, L) {
+  const nodes = ['n1', 'n2', 'n3', 'n4'], arrows = ['a1', 'a2', 'a3'];
+  nodes.forEach((n, i) => set($(n), ramp(t, .1 + i * .25), 0, (1 - ramp(t, .1 + i * .25)) * 40));
+  arrows.forEach((a, i) => { const el = $(a); el.style.opacity = ramp(t, .5 + i * .25); });
+  // packet travel aligned to lines 0..2
+  const r = L.map((l) => l.rel), cx = [260, 720, 1180, 1640];
+  let seg = 0, p = 0;
+  if (t < r[1]) { seg = 0; p = clamp((t - r[0] - 1) / Math.max(1, r[1] - r[0] - 1.5)); }
+  else if (t < r[2]) { seg = 1; p = clamp((t - r[1]) / Math.max(1, r[2] - r[1] - .5)); }
+  else { seg = 2; p = clamp((t - r[2]) / 2.2); }
+  const x = cx[seg] + (cx[seg + 1] - cx[seg]) * ease(p);
+  const pk = $('packet'); pk.style.left = (x - 23) + 'px'; pk.style.top = '262px'; pk.style.opacity = ramp(t, 1);
+  pk.textContent = seg === 1 && p > .3 && p < .8 ? '🔍' : '📄';
+  const active = Math.min(3, seg + (p > .95 ? 1 : 0));
+  nodes.forEach((n, i) => { $(n).style.borderColor = i === active ? 'var(--green)' : 'var(--line)';
+    $(n).style.boxShadow = i === active ? '0 0 40px rgba(47,174,111,.45)' : ''; });
+  set($('s3-tags'), ramp(t, r[1] + .5), 0, (1 - ramp(t, r[1] + .5)) * 30);
+  set($('s3-safe'), ramp(t, r[3] ?? d - 4), 0, (1 - ramp(t, r[3] ?? d - 4)) * 30);
+}
+
+// ---- S4 ----
+const S4_LOG = [
+  ['dim', '› 已收到安装提示词，开始执行…'],
+  ['', '  检查已有安装 …… 未发现，安装到 ~/.wisp-bridge'],
+  ['ok', '✓ 下载 wisp-bridge-windows-x64.zip（v0.4.0）'],
+  ['ok', '✓ 配置开机无窗口静默自启'],
+  ['ok', '✓ 后台启动 wisp_bridge --quiet'],
+  ['ok', '✓ 自检 /status：ok · contract 1 · 已识别文献库'],
+  ['warn', '→ 打开脚本安装页，请在 Tampermonkey 中点「安装」'],
+];
+function s4(t, d, L) {
+  const r = L.map((l) => l.rel);
+  set($('s4-pre'), ramp(t, .1), (1 - ramp(t, .1)) * -40);
+  ['c1', 'c2', 'c3'].forEach((c, i) => { $(c).style.opacity = ramp(t, 1.2 + i * .6, .3); });
+  set($('s4-readme'), ramp(t, r[1] - .2), 0, (1 - ramp(t, r[1] - .2)) * 40);
+  const cp = $('s4-copy'), copied = t > r[1] + 2.2;
+  cp.textContent = copied ? '✓ 已复制' : '📋 复制'; cp.style.transform = `scale(${t > r[1] + 1.9 && t < r[1] + 2.3 ? .92 : 1})`;
+  set($('s4-term'), ramp(t, r[1] + 2.6), 0, (1 - ramp(t, r[1] + 2.6)) * 40);
+  const span = (r[3] + .3) - (r[1] + 3.2), per = span / S4_LOG.length;
+  const shown = Math.floor(clamp((t - (r[1] + 3.2)) / per, 0, S4_LOG.length));
+  const cur = t > r[1] + 3 ? (Math.floor(t * 2.5) % 2 ? '▍' : ' ') : '';
+  $('s4-log').innerHTML = S4_LOG.slice(0, shown).map(([c, s]) => `<span class="${c}">${s}</span>`).join('\n') + (shown < S4_LOG.length ? '\n' + cur : '');
+  const tm = $('s4-tm'), ta = r[3] + .4;
+  set(tm, ramp(t, ta, .4), 0, (1 - back((t - ta) / .5)) * 60);
+  // cursor flies to install button and clicks
+  const cu = $('s4-cursor'), c0 = ta + .8, c1 = c0 + 1.0;
+  const sx = 1650, sy = 980, ex = 1290, ey = 850, e = ease((t - c0) / (c1 - c0));
+  cu.style.left = (sx + (ex - sx) * e) + 'px'; cu.style.top = (sy + (ey - sy) * e) + 'px'; cu.style.opacity = t > c0 ? 1 : 0;
+  const btn = $('s4-install-btn'), clicked = t > c1 + .15;
+  btn.style.transform = `scale(${t > c1 && t < c1 + .25 ? .9 : 1})`;
+  btn.textContent = clicked ? '✓ 已安装' : '安装'; btn.style.background = clicked ? '#22a55a' : '#1f7aec';
+}
+
+// ---- screenshot carousel used by S5 / S6 ----
+const imgCache = {};
+function shotEl(view, key, shot) {
+  if (!imgCache[key]) {
+    const wrap = document.createElement('div'); wrap.style.cssText = 'position:absolute;inset:0;opacity:0';
+    const img = new Image(); img.src = shot.src; img.decoding = 'sync';
+    const ph = document.createElement('div'); ph.className = 'placeholder';
+    ph.innerHTML = `<div style="text-align:center">📷 实拍截图待补<br><span style="font-size:26px">${shot.label}</span></div>`;
+    img.onerror = () => { img.remove(); }; img.onload = () => { ph.remove(); };
+    wrap.appendChild(ph); wrap.appendChild(img);
+    if (shot.hl) shot.hl.forEach(() => { const h = document.createElement('div'); h.className = 'hl'; h.style.opacity = 0; wrap.appendChild(h); });
+    view.appendChild(wrap); imgCache[key] = { wrap, img };
+  }
+  return imgCache[key];
+}
+function carousel(t, d, view, shots, prefix, times) {
+  const vw = 1680, vh = 740;
+  shots.forEach((shot, i) => {
+    const { wrap, img } = shotEl(view, prefix + i, shot);
+    const a = times[i], b = i + 1 < shots.length ? times[i + 1] : d + 1;
+    const o = Math.min(ramp(t, a - .2, .4), 1 - ramp(t, b - .2, .4));
+    wrap.style.opacity = o; wrap.style.visibility = o < 0.01 ? 'hidden' : 'visible';
+    if (img.naturalWidth) {
+      const iw = img.naturalWidth, ih = img.naturalHeight;
+      const base = Math.min(vw / iw, vh / ih);
+      const f = shot.focus; // [x,y,w,h] fractions to zoom into over time
+      const k = ease((t - a - .6) / Math.max(1.5, (b - a) * .5));
+      let s = base, ox = (vw - iw * base) / 2, oy = (vh - ih * base) / 2;
+      if (f) {
+        const s2 = Math.min(vw / (f[2] * iw), vh / (f[3] * ih)) * .92;
+        const ox2 = vw / 2 - (f[0] + f[2] / 2) * iw * s2, oy2 = vh / 2 - (f[1] + f[3] / 2) * ih * s2;
+        s = base + (s2 - base) * k; ox = ox + (ox2 - ox) * k; oy = oy + (oy2 - oy) * k;
+      }
+      img.style.width = iw + 'px'; img.style.transform = `translate(${ox}px,${oy}px) scale(${s})`;
+      [...wrap.querySelectorAll('.hl')].forEach((h, j) => {
+        const [x, y, w, hh, at] = shot.hl[j];
+        h.style.left = (ox + x * iw * s) + 'px'; h.style.top = (oy + y * ih * s) + 'px';
+        h.style.width = (w * iw * s) + 'px'; h.style.height = (hh * ih * s) + 'px';
+        h.style.opacity = ramp(t, a + (at ?? 1.5), .3) * o;
+      });
+    }
+  });
+}
+function s5(t, d, L) {
+  set($('s5-head'), ramp(t, .1)); set($('s5-frame'), ramp(t, .2), 0, (1 - ramp(t, .2)) * 40);
+  const r = L.map((l) => l.rel);
+  carousel(t, d, $('s5-view'), SHOTS.s5, 's5-', [0, r[1], r[3]]);
+}
+function s6(t, d, L) {
+  set($('s6-head'), ramp(t, .1)); set($('s6-frame'), ramp(t, .2), 0, (1 - ramp(t, .2)) * 40);
+  const r = L.map((l) => l.rel);
+  carousel(t, d, $('s6-view'), SHOTS.s6, 's6-', [0, r[2]]);
+}
+function s7(t) { set($('s7-outro').firstElementChild, ramp(t, .1), 0, (1 - ramp(t, .1)) * 30, .94 + .06 * ramp(t, .1)); }
+
+const FN = { 's1-hook': s1, 's2-intro': s2, 's3-how': s3, 's4-install': s4, 's5-use': s5, 's6-result': s6, 's7-outro': s7 };
+window.seek = function (T) {
+  for (const sc of SC) {
+    const el = $(sc.id), lt = T - sc.start, dur = sc.end - sc.start;
+    const vis = T >= sc.start - .01 && T < sc.end + .35;
+    if (!vis) { el.style.opacity = 0; continue; }
+    el.style.opacity = Math.min(ramp(T, sc.start, .35), 1 - ramp(T, sc.end - .05, .35));
+    FN[sc.id](lt, dur, sc.lines);
+  }
+  const line = (window.TIMELINE || []).find((l) => T >= l.start && T < l.start + l.sec + .3);
+  $('cap').textContent = line ? line.text.replace(/[，。]$/, '') : '';
+  $('cap').parentElement.style.opacity = line ? 1 : 0;
+  $('prog').style.width = (T / TOTAL * 100) + '%';
+};
+window.ready = (async () => {
+  if (!window.TIMELINE) window.TIMELINE = await (await fetch('timeline.json')).json();
+  buildTimeline(window.TIMELINE);
+  await Promise.all([...SHOTS.s5, ...SHOTS.s6].map((s) => new Promise((res) => { const i = new Image(); i.onload = i.onerror = res; i.src = s.src; })));
+  const q = new URLSearchParams(location.search);
+  if (q.has('t')) window.seek(+q.get('t'));
+  else if (q.has('play')) { const t0 = performance.now(); const loop = () => { window.seek((performance.now() - t0) / 1000); requestAnimationFrame(loop); }; loop(); }
+  else window.seek(0);
+  return true;
+})();
+</script>
+</body>
+</html>

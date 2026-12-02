@@ -1,0 +1,178 @@
+[
+  {
+    "scene": "s1-hook",
+    "line": 0,
+    "text": "在内网读文献，正文、补充表格、审稿意见，",
+    "file": "audio/s1-hook-1.wav",
+    "sec": 4.79,
+    "start": 0
+  },
+  {
+    "scene": "s1-hook",
+    "line": 1,
+    "text": "要一个个另存为，再一个个导入文献库？",
+    "file": "audio/s1-hook-2.wav",
+    "sec": 3.83,
+    "start": 5.14
+  },
+  {
+    "scene": "s2-intro",
+    "line": 0,
+    "text": "今天介绍的这个小工具，就是来解决这件事的。",
+    "file": "audio/s2-intro-1.wav",
+    "sec": 3.83,
+    "start": 9.57
+  },
+  {
+    "scene": "s2-intro",
+    "line": 1,
+    "text": "它由一个浏览器油猴脚本，加一个本地小程序组成，",
+    "file": "audio/s2-intro-2.wav",
+    "sec": 4.79,
+    "start": 13.75
+  },
+  {
+    "scene": "s2-intro",
+    "line": 2,
+    "text": "能把一篇文献的全部材料，一键送进你的文献库。",
+    "file": "audio/s2-intro-3.wav",
+    "sec": 4.15,
+    "start": 18.89
+  },
+  {
+    "scene": "s3-how",
+    "line": 0,
+    "text": "原理很简单：脚本复用你浏览器里已经登录的合法会话，",
+    "file": "audio/s3-how-1.wav",
+    "sec": 5.11,
+    "start": 23.64
+  },
+  {
+    "scene": "s3-how",
+    "line": 1,
+    "text": "把文件交给只在本机运行的接收程序，校验真伪，",
+    "file": "audio/s3-how-2.wav",
+    "sec": 4.47,
+    "start": 29.1
+  },
+  {
+    "scene": "s3-how",
+    "line": 2,
+    "text": "再通过文献库软件的官方扩展接口写入。",
+    "file": "audio/s3-how-3.wav",
+    "sec": 3.83,
+    "start": 33.92
+  },
+  {
+    "scene": "s3-how",
+    "line": 3,
+    "text": "不破解付费墙，也不改动文献库软件的一行代码。",
+    "file": "audio/s3-how-4.wav",
+    "sec": 4.47,
+    "start": 38.1
+  },
+  {
+    "scene": "s4-install",
+    "line": 0,
+    "text": "安装交给人工智能助手就行。先装好文献库软件和油猴扩展，",
+    "file": "audio/s4-install-1.wav",
+    "sec": 5.75,
+    "start": 43.17
+  },
+  {
+    "scene": "s4-install",
+    "line": 1,
+    "text": "打开项目说明，复制一键安装提示词，发给你常用的编程助手。",
+    "file": "audio/s4-install-2.wav",
+    "sec": 5.75,
+    "start": 49.27
+  },
+  {
+    "scene": "s4-install",
+    "line": 2,
+    "text": "它会自动下载、设置开机自启，并完成自检。",
+    "file": "audio/s4-install-3.wav",
+    "sec": 4.47,
+    "start": 55.37
+  },
+  {
+    "scene": "s4-install",
+    "line": 3,
+    "text": "最后弹出脚本安装页，你只需要点一下安装。",
+    "file": "audio/s4-install-4.wav",
+    "sec": 3.83,
+    "start": 60.19
+  },
+  {
+    "scene": "s5-use",
+    "line": 0,
+    "text": "之后打开任意期刊文章，点右下角的小圆标。",
+    "file": "audio/s5-use-1.wav",
+    "sec": 4.15,
+    "start": 64.62
+  },
+  {
+    "scene": "s5-use",
+    "line": 1,
+    "text": "正文、补充表格、审稿意见都已自动识别，",
+    "file": "audio/s5-use-2.wav",
+    "sec": 4.15,
+    "start": 69.12
+  },
+  {
+    "scene": "s5-use",
+    "line": 2,
+    "text": "每个文件还会自动分类，并写好备注。",
+    "file": "audio/s5-use-3.wav",
+    "sec": 3.51,
+    "start": 73.62
+  },
+  {
+    "scene": "s5-use",
+    "line": 3,
+    "text": "选好文献库，点一键送入，就完成了。",
+    "file": "audio/s5-use-4.wav",
+    "sec": 3.83,
+    "start": 77.48
+  },
+  {
+    "scene": "s6-result",
+    "line": 0,
+    "text": "切回文献库软件，文章和附件都已就位，",
+    "file": "audio/s6-result-1.wav",
+    "sec": 4.15,
+    "start": 81.91
+  },
+  {
+    "scene": "s6-result",
+    "line": 1,
+    "text": "还能直接对正文和补充材料向人工智能提问。",
+    "file": "audio/s6-result-2.wav",
+    "sec": 4.15,
+    "start": 86.41
+  },
+  {
+    "scene": "s6-result",
+    "line": 2,
+    "text": "遇到抓不到的网站，把排障提示词发给助手，它会读日志帮你分析。",
+    "file": "audio/s6-result-3.wav",
+    "sec": 6.39,
+    "start": 90.91
+  },
+  {
+    "scene": "s7-outro",
+    "line": 0,
+    "text": "这个工具完全开源免费。",
+    "file": "audio/s7-outro-1.wav",
+    "sec": 2.55,
+    "start": 97.9
+  },
+  {
+    "scene": "s7-outro",
+    "line": 1,
+    "text": "项目地址就在屏幕上，欢迎试用和反馈。",
+    "file": "audio/s7-outro-2.wav",
+    "sec": 3.83,
+    "start": 100.8
+  }
+]

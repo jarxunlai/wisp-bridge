@@ -9,6 +9,22 @@
 
 ---
 
+## 🎬 两分钟科普视频
+
+[![Wisp Bridge 科普视频：点击观看](docs/video/cover.jpg)](docs/video/wisp-bridge-video.mp4)
+
+**[▶ 点击观看《Wisp Bridge：内网文献一键入库》（1 分 47 秒 · 1080p · 中文配音 + 字幕）](docs/video/wisp-bridge-video.mp4)**
+
+视频用约两分钟讲清楚三件事：
+
+1. **它解决什么问题**：内网读文献时，正文、补充表格、审稿意见要一个个另存再导入；
+2. **它怎么工作**：油猴脚本复用浏览器已登录会话 → 本机 `127.0.0.1:19421` 接收端校验 → Wisp Study 官方扩展接口写入，不破解付费墙、不改 Wisp Study 代码；
+3. **怎么装、怎么用**：把下文的一键安装 Prompt 交给 AI 助手完成安装，再在期刊页点右下角 **W** 小圆标一键送入（实拍演示基于开放获取的 Nature Communications 文章）。
+
+> 字幕文件 [`subtitles.srt`](docs/video/subtitles.srt) 与分镜稿 [`分镜稿.md`](docs/video/分镜稿.md) 一并提供；视频的动画源码、配音与渲染脚本见 [`docs/video/`](docs/video/README.md)，可一键重新生成。
+
+---
+
 ## 核心特性
 
 - **对 Wisp Study 零侵入、零内部库耦合**：完全独立运行，不修改 Wisp Study 源码、不直接读写 `wisp-paper.sqlite` / `settings.json`，仅通过 Wisp Study 官方扩展约定（`cli.json` + `wisp mcp` `contract: 1`）通信，永远兼容客户端后续升级。
@@ -156,6 +172,7 @@ wisp-bridge/
 ├── wisp-study-bridge.user.js   # Tampermonkey 浏览器端脚本（Shadow DOM 可拖拽贴边浮窗）
 ├── start-background.vbs        # Windows 无窗口静默启动器
 ├── install-autostart.ps1       # Windows 开机自启安装 / 卸载脚本
+├── docs/video/                 # 科普视频成片、字幕、分镜稿及可复现的动画 / 配音 / 渲染源码
 └── LICENSE                     # MIT 开源许可证
 ```
 
