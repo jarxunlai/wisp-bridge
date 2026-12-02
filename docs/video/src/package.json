@@ -1,0 +1,17 @@
+{
+  "name": "wisp-bridge-video",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Sources for the Wisp Bridge explainer video (animation, narration, renderer)",
+  "license": "MIT",
+  "type": "commonjs",
+  "scripts": {
+    "audio": "node build-audio.mjs",
+    "stills": "node render.mjs stills",
+    "render": "node render.mjs video"
+  },
+  "dependencies": {
+    "ffmpeg-static": "^5.2.0",
+    "playwright-core": "^1.57.0"
+  }
+}
