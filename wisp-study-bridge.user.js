@@ -2,7 +2,7 @@
 // @name         Wisp Study 内网全文与附件助手
 // @namespace    https://github.com/jarxunlai/wisp-bridge
 // @homepageURL  https://github.com/jarxunlai/wisp-bridge
-// @version      0.4.0
+// @version      0.4.1
 // @description  在期刊页面复用浏览器已验证的内网会话，一键将正文 PDF、补充材料（Supplement / 副表）与同行评议（Peer Review）送入本地 Wisp Study 文献库
 // @author       Wisp Study Local Bridge
 // @match        *://*/*
@@ -174,6 +174,62 @@
     return null;
   }
 
+  function isAggregatorHost(hostname) {
+    return /(^|\.)(pmc\.ncbi\.nlm\.nih\.gov|pubmed\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov|europepmc\.org)$/i.test(hostname || '');
+  }
+
+  function isPmcFileUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl, location.href);
+      return /(^|\.)(pmc\.ncbi\.nlm\.nih\.gov|ncbi\.nlm\.nih\.gov)$/i.test(u.hostname);
+    } catch {
+      return false;
+    }
+  }
+
+  function doiToResolverUrl(doi) {
+    if (!doi) return '';
+    const clean = String(doi).trim().replace(/^https?:\/\/(dx\.)?doi\.org\//i, '');
+    return clean ? `https://doi.org/${encodeURI(clean)}` : '';
+  }
+
+  function findPublisherPageUrl(doi) {
+    const host = location.hostname.toLowerCase();
+    const isInReferences = el => !!(el && el.closest && el.closest('#references, #bibliography, .references, .bibliography, [id*="reference" i], [id*="bibliograph" i], [class*="reference" i], [class*="bibliograph" i], footer'));
+
+    if (host.endsWith('ncbi.nlm.nih.gov')) {
+      const pmcPub = document.querySelector('a[data-ga-label*="publisher_link" i][href], a[aria-label*="publisher site" i][href], a[title*="publisher site" i][href]');
+      if (pmcPub && !isInReferences(pmcPub)) {
+        try {
+          const u = new URL(pmcPub.getAttribute('href'), location.href);
+          if (/^https?:$/i.test(u.protocol) && !isAggregatorHost(u.hostname)) return u.href;
+        } catch {}
+      }
+      const pubmedLinks = document.querySelectorAll('.full-text-links-list a[href], .full-text-links a[href], a[data-ga-category="full_text"][href]');
+      for (const a of pubmedLinks) {
+        if (isInReferences(a)) continue;
+        try {
+          const u = new URL(a.getAttribute('href'), location.href);
+          if (/^https?:$/i.test(u.protocol) && !isAggregatorHost(u.hostname)) return u.href;
+        } catch {}
+      }
+    } else if (host.endsWith('europepmc.org')) {
+      const extLinks = document.querySelectorAll('a[href*="doi.org/10."], a[data-test*="fulltext" i][href]');
+      for (const a of extLinks) {
+        if (isInReferences(a)) continue;
+        try {
+          const u = new URL(a.getAttribute('href'), location.href);
+          if (/^https?:$/i.test(u.protocol) && !isAggregatorHost(u.hostname)) return u.href;
+        } catch {}
+      }
+    }
+
+    if (doi && isAggregatorHost(host)) {
+      return doiToResolverUrl(doi);
+    }
+    return '';
+  }
+
   function collectMetadata() {
     let doi = extractDoiFromText(metaContent(['citation_doi', 'prism.doi', 'bepress_citation_doi', 'dc.identifier.doi', 'dc.identifier']))
       || extractDoiFromText(location.href);
@@ -213,8 +269,9 @@
       const absEl = document.querySelector('#abstracts, div.abstract.author, section[data-title="Abstract"], #Abs1-content, .abstract-content');
       if (absEl) abstractText = absEl.textContent.replace(/\s+/g, ' ').trim();
     }
+    const publisherUrl = findPublisherPageUrl(doi);
 
-    return { title, authors, journal, year, doi, pmid, url: location.href, abstractText };
+    return { title, authors, journal, year, doi, pmid, url: location.href, abstractText, publisherUrl };
   }
 
   function findMainPdfUrls() {
@@ -238,6 +295,8 @@
       'a.article-tools__ctrl--pdf',
       'a.show-pdf',
       'a[href*="/pmc/articles/"][href*="/pdf/"]',
+      'a[href*="/articles/PMC"][href*="/pdf/"]',
+      'a[data-ga-label*="pdf_download" i]',
       'a[href*="/doi/pdfdirect/"]',
       'a[href*="/doi/epdf/"]',
       'link[rel="alternate"][type="application/pdf"]'
@@ -268,18 +327,21 @@
     }
 
     const signedCdnRe = /(silverchair-cdn\.com|watermark\.silverchair\.com|sciencedirectassets\.com|[?&](Signature|token|guestAccessKey|md5)=)/i;
-    const ordered = [];
-    const pushUnique = u => {
+    const allCandidates = [];
+    const pushRaw = (u, signed) => {
       if (!u) return;
       const bare = u.split('#')[0];
-      if (!ordered.some(x => x.split('#')[0] === bare)) ordered.push(u);
+      if (!allCandidates.some(x => x.url.split('#')[0] === bare)) {
+        allCandidates.push({ url: u, signed, pmc: isPmcFileUrl(u) });
+      }
     };
     for (const u of domUrls) {
-      if (signedCdnRe.test(u)) pushUnique(u);
+      if (signedCdnRe.test(u)) pushRaw(u, true);
     }
-    if (normMeta) pushUnique(normMeta);
-    for (const u of domUrls) pushUnique(u);
-    return ordered;
+    if (normMeta) pushRaw(normMeta, signedCdnRe.test(normMeta));
+    for (const u of domUrls) pushRaw(u, false);
+    allCandidates.sort((a, b) => Number(a.pmc) - Number(b.pmc) || Number(b.signed) - Number(a.signed));
+    return allCandidates.map(x => x.url);
   }
 
   const SECTION_HEADING_RE = /^(abstract|background(\s+and\s+aims)?|aims?|objectives?|introduction|methods?|materials?\s+and\s+methods?|results?|discussion|conclusions?|summary|references|bibliography|acknowledg(e)?ments?|funding|disclosures?|conflicts?\s+of\s+interest|supplementary\s+(data|materials?|information|files?|tables?|appendix)|supporting\s+information|supplemental\s+(data|materials?|information|files?)|online\s+supplementary\s+materials?|data\s+availability(\s+statement)?)$/i;
@@ -316,12 +378,18 @@
     return heading || '';
   }
 
+  const IMAGE_SUPP_EXT_RE = /\.(png|jpe?g|gif|bmp|tiff?|webp|svg)(\?|#|$)/i;
+  const ARCHIVE_SUPP_EXT_RE = /\.(zip|gz|tar|tgz|7z|rar)(\?|#|$)/i;
+
   function classifyLink(href, label, sectionText) {
     const hay = `${href} ${label} ${sectionText}`.toLowerCase();
     if (/peer[\s_-]?review|transparent[\s_-]?peer|review[\s_-]?file|reviewer|decision[\s_-]?letter|author[\s_-]?response|rebuttal|referee[\s_-]?report|同行评议|审稿/.test(hay)) {
       return 'peer_review';
     }
-    if (/\.(xlsx|xlsm|csv|tsv)(\?|#|$)/i.test(href) || /table\s*s\d|supp.*table|data\s*s\d|补充表/.test(hay)) {
+    if (IMAGE_SUPP_EXT_RE.test(href)) {
+      return 'figure';
+    }
+    if (/\.(xlsx|xlsm|xls|csv|tsv)(\?|#|$)/i.test(href) || /table\s*s\d|supp.*table|data\s*s\d|补充表/.test(hay)) {
       return 'table';
     }
     return 'supplement';
@@ -373,7 +441,7 @@
 
   function canonicalSuppKey(href, label) {
     const cleanHref = href.split('#')[0];
-    const extMatch = `${cleanHref} ${label}`.match(/\.(pdf|xlsx|xlsm|csv|tsv|docx|pptx|zip|gz|txt)(\?|#|\b|\]|$)/i);
+    const extMatch = `${cleanHref} ${label}`.match(/\.(pdf|xlsx|xlsm|xls|csv|tsv|docx|pptx|zip|gz|txt|png|jpe?g|gif|tiff?|webp)(\?|#|\b|\]|$)/i);
     const ext = extMatch ? extMatch[1].toLowerCase() : '';
     const m =
       cleanHref.match(/inline-supplementary-material-0*(\d+)/i) ||
@@ -389,6 +457,7 @@
     const seen = new Set();
     const byUrlKey = new Map();
     const bySuppKey = new Map();
+    let domSeq = 0;
     const pageBare = location.href.split('#')[0];
     const pageDedupe = dedupeUrlKey(pageBare);
     seen.add(pageBare);
@@ -410,7 +479,8 @@
         kind: 'fulltext',
         roleHint: 'fulltext',
         note: '',
-        checked: true
+        checked: true,
+        _domOrder: domSeq++
       });
     }
 
@@ -460,7 +530,8 @@
       const urlKey = dedupeUrlKey(normHref);
       const role = classifyLink(normHref, label, secTitle);
       const fileName = guessFileName(normHref, label);
-      const isArchive = /\.(zip|gz|tar)(\?|$)/i.test(normHref);
+      const isArchive = ARCHIVE_SUPP_EXT_RE.test(normHref) || ARCHIVE_SUPP_EXT_RE.test(fileName);
+      const isImage = IMAGE_SUPP_EXT_RE.test(normHref) || IMAGE_SUPP_EXT_RE.test(fileName);
       const suppKey = canonicalSuppKey(normHref, label);
 
       // Deduplicate identical CDN asset paths that only differ in CloudFront / S3 signature query parameters.
@@ -470,7 +541,9 @@
           if (label && (existing.label === existing.fileName || GENERIC_LINK_TEXT_RE.test(existing.label) || SECTION_HEADING_RE.test(existing.label))) {
             existing.label = label;
           }
-          if (urlExpiresEpoch(normHref) > urlExpiresEpoch(existing.url)) {
+          const preferNew = (isPmcFileUrl(existing.url) && !isPmcFileUrl(normHref))
+            || urlExpiresEpoch(normHref) > urlExpiresEpoch(existing.url);
+          if (preferNew) {
             existing.fallbackUrls = [existing.url, ...(existing.fallbackUrls || [])];
             existing.url = normHref;
           } else if (normHref !== existing.url) {
@@ -486,7 +559,9 @@
         if (existing && /^data\s+supplement\s+\d+$/i.test(existing.label) && label && !/^data\s+supplement/i.test(label)) {
           existing.label = label;
         }
-        if (existing && /highwire\/filestream/i.test(normHref) && !/highwire\/filestream/i.test(existing.url)) {
+        const preferNew = (isPmcFileUrl(existing.url) && !isPmcFileUrl(normHref))
+          || (/highwire\/filestream/i.test(normHref) && !/highwire\/filestream/i.test(existing.url));
+        if (existing && preferNew) {
           existing.fallbackUrls = [existing.url, ...(existing.fallbackUrls || [])];
           existing.url = normHref;
           existing.fileName = guessFileName(normHref, existing.label);
@@ -507,9 +582,36 @@
         kind: 'supplement',
         roleHint: role,
         note: '',
-        checked: !isArchive && items.filter(x => x.kind === 'supplement').length < 12
+        checked: false,
+        _isArchive: isArchive,
+        _isImage: isImage,
+        _domOrder: domSeq++
       });
     });
+
+    const suppPriority = it => {
+      if (it.kind === 'fulltext') return 0;
+      if (it._isImage) return 5;
+      if (it._isArchive) return 4;
+      if (it.roleHint === 'peer_review') return 1;
+      if (it.roleHint === 'table') return 2;
+      return 3;
+    };
+    items.sort((a, b) => suppPriority(a) - suppPriority(b) || (a._domOrder - b._domOrder));
+
+    let autoCheckedSupps = 0;
+    for (const it of items) {
+      if (it.kind === 'fulltext') {
+        it.checked = true;
+      } else if (it._isImage || it._isArchive) {
+        it.checked = false;
+      } else if (autoCheckedSupps < 12) {
+        it.checked = true;
+        autoCheckedSupps++;
+      } else {
+        it.checked = false;
+      }
+    }
 
     return items;
   }
@@ -668,8 +770,78 @@
   }
 
   function looksLikeHtml(u8) {
-    const head = new TextDecoder('utf-8', { fatal: false }).decode(u8.subarray(0, Math.min(u8.length, 2048))).trimStart().toLowerCase();
-    return head.startsWith('<!doctype html') || head.startsWith('<html') || head.startsWith('<head') || head.startsWith('<body');
+    if (!u8 || !u8.length) return false;
+    let head = new TextDecoder('utf-8', { fatal: false }).decode(u8.subarray(0, Math.min(u8.length, 4096)));
+    if (head.charCodeAt(0) === 0xfeff) head = head.slice(1);
+    head = head.trimStart().toLowerCase();
+    while (head.startsWith('<!--')) {
+      const end = head.indexOf('-->');
+      if (end < 0) return true;
+      head = head.slice(end + 3).trimStart();
+    }
+    return head.startsWith('<!doctype html')
+      || head.startsWith('<html')
+      || head.startsWith('<head')
+      || head.startsWith('<body')
+      || head.startsWith('<meta ')
+      || head.startsWith('<title')
+      || head.startsWith('<script');
+  }
+
+  function extractHtmlTitle(u8) {
+    if (!u8 || !u8.length) return '';
+    const sample = new TextDecoder('utf-8', { fatal: false }).decode(u8.subarray(0, Math.min(u8.length, 4096)));
+    const m = sample.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (!m) return '';
+    return m[1].replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+
+  function isImageBytes(u8) {
+    if (!u8 || u8.length < 6) return false;
+    if (u8[0] === 0x89 && u8[1] === 0x50 && u8[2] === 0x4e && u8[3] === 0x47) return true;
+    if (u8[0] === 0xff && u8[1] === 0xd8 && u8[2] === 0xff) return true;
+    if (u8[0] === 0x47 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x38) return true;
+    if (u8.length >= 12 && u8[0] === 0x52 && u8[1] === 0x49 && u8[2] === 0x46 && u8[3] === 0x46 && u8[8] === 0x57 && u8[9] === 0x45 && u8[10] === 0x42 && u8[11] === 0x50) return true;
+    return false;
+  }
+
+  function classifyInvalidPayload(u8, wantPdf) {
+    if (!u8 || u8.length === 0) {
+      return { kind: 'empty', reason: '返回内容为空（0 字节）' };
+    }
+    if (looksLikeHtml(u8)) {
+      const title = extractHtmlTitle(u8);
+      const headSample = new TextDecoder('utf-8', { fatal: false }).decode(u8.subarray(0, Math.min(u8.length, 4096)));
+      if (/preparing\s+to\s+download/i.test(title) || /preparing\s+to\s+download|cloudpmc-viewer-pow/i.test(headSample)) {
+        return {
+          kind: 'download_interstitial',
+          reason: '站点返回「Preparing to download」下载准备页，未直接返回文件内容'
+        };
+      }
+      if (/just a moment|attention required|cloudflare|verify you are human|security check/i.test(`${title} ${headSample.slice(0, 600)}`)) {
+        return {
+          kind: 'challenge_html',
+          reason: `站点安全验证页拦截${title ? `（${title}）` : ''}`
+        };
+      }
+      if (wantPdf) {
+        return {
+          kind: 'html_instead_of_pdf',
+          reason: `拿到的不是 PDF（${title ? `返回网页：${title}` : '多半是阅读器外壳页、登录页或验证页'}）`
+        };
+      }
+      return {
+        kind: 'html_instead_of_file',
+        reason: `拿到的不是文件而是 HTML 网页${title ? `（${title}）` : ''}`
+      };
+    }
+    if (wantPdf && !hasPdfMagic(u8)) {
+      if (isImageBytes(u8)) {
+        return { kind: 'not_pdf', reason: '拿到的不是 PDF（返回的是图片而非 PDF）' };
+      }
+      return { kind: 'not_pdf', reason: '拿到的不是有效的 PDF 文件' };
+    }
+    return null;
   }
 
   function cleanExtractedUrl(raw) {
@@ -903,8 +1075,9 @@
   async function fetchSmartBytes(url, expectPdf, onRetryNote) {
     const first = await fetchRawBytes(url, onRetryNote);
     let { bytes, finalUrl, via, httpStatus, contentType, retries, elapsedMs, windowFetchError } = first;
+    const wantPdf = !!(expectPdf || /\.pdf(\?|#|$)/i.test(url));
     // Unwrap intermediate HTML PDF viewer wrappers (e.g. ScienceDirect / Gastroenterology / Wiley / Silverchair).
-    if ((expectPdf || /\.pdf(\?|#|$)/i.test(url)) && !hasPdfMagic(bytes) && looksLikeHtml(bytes)) {
+    if (wantPdf && !hasPdfMagic(bytes) && looksLikeHtml(bytes)) {
       const html = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
       const inner = extractEmbeddedPdfUrl(html, finalUrl);
       if (inner && inner !== url) {
@@ -919,6 +1092,27 @@
         if (!windowFetchError && second.windowFetchError) windowFetchError = second.windowFetchError;
       }
     }
+
+    const invalid = classifyInvalidPayload(bytes, wantPdf);
+    if (invalid) {
+      const err = new Error(invalid.reason);
+      err._kind = invalid.kind;
+      err._trace = {
+        ok: false,
+        requestedUrl: url,
+        finalUrl,
+        via,
+        windowFetchError: windowFetchError || undefined,
+        httpStatus,
+        contentType,
+        sizeBytes: bytes.length,
+        headPreview: previewHead(bytes),
+        retries,
+        elapsedMs
+      };
+      throw err;
+    }
+
     return {
       bytes,
       finalUrl,
@@ -938,16 +1132,64 @@
     };
   }
 
-  async function fetchItemWithFallbacks(it, onRetryNote) {
-    const candidates = [it.url, ...(it.fallbackUrls || [])].filter(Boolean);
+  async function fetchItemWithFallbacks(it, onRetryNote, interstitialHosts) {
+    const rawCandidates = [it.url, ...(it.fallbackUrls || [])].filter(Boolean);
+    if (!rawCandidates.length) throw new Error('无可用下载链接');
+
+    const usableCandidates = [];
+    let skippedHost = '';
+    for (const c of rawCandidates) {
+      let h = '';
+      try { h = new URL(c, location.href).hostname.toLowerCase(); } catch {}
+      if (h && interstitialHosts && interstitialHosts.has(h)) {
+        if (!skippedHost) skippedHost = h;
+      } else {
+        usableCandidates.push(c);
+      }
+    }
+
+    if (usableCandidates.length === 0) {
+      const err = new Error(`站点（${skippedHost}）已返回「Preparing to download」下载准备页，跳过重复请求`);
+      err._kind = 'download_interstitial';
+      err._host = skippedHost;
+      err._shortCircuited = true;
+      err._trace = {
+        ok: false,
+        requestedUrl: it.url,
+        finalUrl: '',
+        via: 'short-circuit(interstitial)',
+        httpStatus: 200,
+        contentType: 'text/html',
+        sizeBytes: 0,
+        headPreview: 'Skipped: same-host download interstitial already detected',
+        retries: 0,
+        elapsedMs: 0
+      };
+      throw err;
+    }
+
     let lastErr = null;
-    for (let uIdx = 0; uIdx < candidates.length; uIdx++) {
+    for (let uIdx = 0; uIdx < usableCandidates.length; uIdx++) {
+      const targetUrl = usableCandidates[uIdx];
       try {
-        return await fetchSmartBytes(candidates[uIdx], it.kind === 'fulltext', onRetryNote);
+        const res = await fetchSmartBytes(targetUrl, it.kind === 'fulltext', onRetryNote);
+        if (uIdx > 0 || skippedHost) {
+          res.trace.via = `${res.trace.via} (fallback)`;
+        }
+        return res;
       } catch (err) {
         lastErr = err;
-        if (uIdx + 1 < candidates.length && onRetryNote) {
-          onRetryNote(`主链接失败 (${err.message})，尝试备用链接…`);
+        if (err && err._kind === 'download_interstitial') {
+          try {
+            const h = new URL(targetUrl, location.href).hostname.toLowerCase();
+            if (h) {
+              err._host = h;
+              if (interstitialHosts) interstitialHosts.add(h);
+            }
+          } catch {}
+        }
+        if (uIdx + 1 < usableCandidates.length && onRetryNote) {
+          onRetryNote(`主链接不可用 (${err.message})，切换备用链接继续导入…`);
         }
       }
     }
@@ -997,6 +1239,7 @@
     busy: false,
     statusText: '',
     statusTone: 'muted',
+    guideMode: '',
     libraries: [],
     selectedLibrary: '',
     matched: null,
@@ -1111,7 +1354,13 @@
     if (item.kind === 'fulltext') return { text: '正文 PDF', bg: '#e6f2ec', fg: '#1d6b46' };
     if (item.roleHint === 'peer_review') return { text: '同行评议', bg: '#fef3c7', fg: '#92400e' };
     if (item.roleHint === 'table') return { text: '补充表格', bg: '#e0ecff', fg: '#1e40af' };
+    if (item.roleHint === 'figure') return { text: '补充图片', bg: '#f3e8ff', fg: '#6b21a8' };
     return { text: '补充材料', bg: '#f1f0ec', fg: '#57534e' };
+  }
+
+  function truncateLabel(s, maxLen) {
+    const clean = String(s || '').trim();
+    return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
   }
 
   function mountUi(forceOpen) {
@@ -1154,8 +1403,10 @@
         if (it.alreadyStored) it.checked = false;
       });
       state.statusText = '';
+      state.guideMode = '';
     } catch (err) {
       state.online = false;
+      state.guideMode = '';
       if (err && err._bridgeOnline) {
         state.bridgeAlive = true;
         state.statusTone = 'err';
@@ -1173,6 +1424,7 @@
     if (state.busy) return;
     if (state.matched && state.matched.inTrash) {
       state.statusTone = 'err';
+      state.guideMode = '';
       state.statusText = '该篇文献当前在 Wisp Study 回收站中，请先在客户端回收站恢复后再挂入文件。';
       render();
       return;
@@ -1180,15 +1432,20 @@
     const chosen = state.items.filter(x => x.checked);
     if (chosen.length === 0 && state.matched) {
       state.statusTone = 'warn';
-      state.statusText = '请至少勾选一个要发送的文件，或在下方粘贴链接 / 拖入本地文件。';
+      state.guideMode = '';
+      state.statusText = '文献条目已在库中；请至少勾选一个要追加的附件，或在下方粘贴链接 / 拖入本地文件。';
       render();
       return;
     }
     state.busy = true;
     state.statusTone = 'muted';
+    state.guideMode = '';
     const filesPayload = [];
     const clientTraces = [];
     const localErrors = [];
+    const interstitialHosts = new Set();
+    let interstitialBlockedCount = 0;
+    let interstitialHostSample = '';
     let hitCloudflareBlock = false;
 
     let prevBytesLen = 0;
@@ -1227,10 +1484,14 @@
       state.statusText = `正在拉取 (${i + 1}/${chosen.length})：${it.label}…`;
       render();
       try {
-        const { bytes, finalUrl, trace } = await fetchItemWithFallbacks(it, note => {
-          state.statusText = `(${i + 1}/${chosen.length}) ${it.label}：${note}`;
-          render();
-        });
+        const { bytes, finalUrl, trace } = await fetchItemWithFallbacks(
+          it,
+          note => {
+            state.statusText = `(${i + 1}/${chosen.length}) ${it.label}：${note}`;
+            render();
+          },
+          interstitialHosts
+        );
         prevBytesLen = bytes.length;
         trace.label = it.label;
         clientTraces.push(trace);
@@ -1245,14 +1506,15 @@
           trace
         });
       } catch (err) {
+        prevBytesLen = 0;
         const extra = (err && err._trace) || {};
-        if (extra.httpStatus === 403 && /just a moment|cloudflare|challenge/i.test(extra.headPreview || '')) {
+        if ((err && err._kind === 'challenge_html') || (extra.httpStatus === 403 && /just a moment|cloudflare|challenge/i.test(extra.headPreview || ''))) {
           hitCloudflareBlock = true;
         }
         clientTraces.push({
           ok: false,
           label: it.label,
-          requestedUrl: it.url,
+          requestedUrl: extra.requestedUrl || it.url,
           finalUrl: extra.finalUrl || '',
           via: extra.via || 'unknown',
           windowFetchError: extra.windowFetchError || undefined,
@@ -1264,7 +1526,14 @@
           elapsedMs: extra.elapsedMs || 0,
           error: err.message || String(err)
         });
-        localErrors.push(`${it.label}：拉取失败 (${err.message})`);
+        if (err && err._kind === 'download_interstitial') {
+          interstitialBlockedCount++;
+          if (!interstitialHostSample) {
+            try { interstitialHostSample = err._host || new URL(it.url, location.href).hostname; } catch {}
+          }
+        } else {
+          localErrors.push(`${it.label}：${err.message || String(err)}`);
+        }
       }
     }
 
@@ -1272,18 +1541,29 @@
       ? '；若站点 Cloudflare 拦截后台拉取，可点页面 PDF 打开后复制地址栏链接点「+正文」，或直接将已下载文件拖入本面板 / 点「📂」'
       : '';
 
-    if (filesPayload.length === 0 && chosen.length > 0) {
+    const canUpsertPaper = !!(
+      state.matched
+      || (state.meta && (state.meta.doi || state.meta.pmid || (state.meta.title && state.meta.title.trim())))
+    );
+
+    if (filesPayload.length === 0 && chosen.length > 0 && !canUpsertPaper) {
+      const failReasons = [];
+      if (interstitialBlockedCount > 0) {
+        failReasons.push(`${interstitialBlockedCount} 个文件因 ${interstitialHostSample || '站点'} 返回「Preparing to download」下载准备页未能拉取`);
+      }
+      failReasons.push(...localErrors);
       await bridgePostLog({
         event: 'ingest_all_fetch_failed',
         pageUrl: location.href,
         paperTitle: state.meta ? state.meta.title : '',
         doi: state.meta ? state.meta.doi : '',
-        summary: localErrors.join('；'),
+        summary: failReasons.join('；'),
         clientTraces
       });
       state.busy = false;
       state.statusTone = 'err';
-      state.statusText = `${localErrors.join('；')}${cfTip}（已写入诊断日志，点右上角 📋 查看详情）`;
+      state.guideMode = interstitialBlockedCount > 0 ? 'interstitial' : '';
+      state.statusText = `文献条目：未新建（未识别页面元数据） · 附件：保存 0 个，未保存 ${chosen.length} 个（${failReasons.join('；')}）${cfTip}`;
       render();
       return;
     }
@@ -1301,20 +1581,36 @@
       });
       const savedN = (res.saved || []).length;
       const skipN = (res.skipped || []).length;
-      const allFails = [...localErrors, ...(res.failed || []).map(f => `${f.fileName || f.url}：${f.reason}`)];
+      const backendFails = (res.failed || []).map(f => `${f.fileName || f.url}：${f.reason}`);
+      const totalFailCount = interstitialBlockedCount + localErrors.length + backendFails.length;
+      const entryAction = res.paperAdded ? '已新建入库' : '已在库中';
+      const inboxNote = res.inInbox ? '（保留在「筛选」队列）' : '';
+
       state.busy = false;
       await refreshStatus(state.selectedLibrary);
-      if (allFails.length === 0) {
+
+      if (chosen.length === 0) {
         state.statusTone = 'ok';
-        const inboxNote = res.inInbox ? '（文献仍保留在「筛选」队列待你判断）' : '';
-        state.statusText = `已送入「${res.libraryName}」（新增 ${savedN} 个${skipN ? `，已存在跳过 ${skipN} 个` : ''}）${inboxNote}。切回 Wisp Study 窗口即自动刷新显示。`;
+        state.guideMode = '';
+        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：本页未勾选文件。`;
+      } else if (totalFailCount === 0) {
+        state.statusTone = 'ok';
+        state.guideMode = '';
+        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：新增 ${savedN} 个${skipN ? `，已存在跳过 ${skipN} 个` : ''}。切回 Wisp Study 窗口即自动刷新显示。`;
       } else {
+        const failParts = [];
+        if (interstitialBlockedCount > 0) {
+          failParts.push(`${interstitialBlockedCount} 个文件因 ${interstitialHostSample || '站点'} 返回「Preparing to download」下载准备页未能直接拉取`);
+        }
+        failParts.push(...localErrors, ...backendFails);
         state.statusTone = 'warn';
-        state.statusText = `保存 ${savedN} 个${skipN ? `，跳过 ${skipN} 个` : ''}，失败 ${allFails.length} 个（点右上角 📋 查看诊断日志）：${allFails.join('；')}${cfTip}`;
+        state.guideMode = interstitialBlockedCount > 0 ? 'interstitial' : '';
+        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：保存 ${savedN} 个${skipN ? `，跳过 ${skipN} 个` : ''}，未保存 ${totalFailCount} 个（${failParts.join('；')}）${cfTip}`;
       }
     } catch (err) {
       state.busy = false;
       state.statusTone = 'err';
+      state.guideMode = '';
       state.statusText = err.message;
     }
     render();
@@ -1434,6 +1730,8 @@
         select:focus, input[type="text"]:focus { border-color: #1d6b46; }
         .meta-box { padding: 6px 8px; border-radius: 7px; background: #f1efe9; font-size: 11.5px; line-height: 1.4; color: #44403c; }
         .meta-title { font-weight: 600; color: #1c1917; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+        .pub-link { display: inline-flex; align-items: center; gap: 3px; color: #1d6b46; font-weight: 600; text-decoration: none; font-size: 11.5px; }
+        .pub-link:hover { text-decoration: underline; color: #165437; }
         .fold-bar { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: #57534e; cursor: pointer; user-select: none; padding: 2px 1px; }
         .fold-bar:hover { color: #1c1917; }
         .list { display: flex; flex-direction: column; gap: 5px; max-height: 175px; overflow-y: auto; padding-right: 2px; }
@@ -1448,7 +1746,10 @@
         .btn-primary { background: #1d6b46; border-color: #1d6b46; color: #fff; width: 100%; padding: 7px 12px; font-size: 12.5px; }
         .btn-primary:hover { background: #165437; }
         .btn-primary:disabled { opacity: 0.55; cursor: default; }
-        .status { font-size: 11.5px; line-height: 1.4; color: ${toneColor}; word-break: break-word; }
+        .status { font-size: 11.5px; line-height: 1.45; color: ${toneColor}; word-break: break-word; }
+        .guide-box { padding: 7px 8px; border-radius: 7px; background: #fffbeb; border: 1px solid #fde68a; color: #78350f; font-size: 11.5px; line-height: 1.45; display: flex; flex-direction: column; gap: 6px; }
+        .pub-cta { display: block; text-align: center; padding: 5px 8px; border-radius: 6px; background: #1d6b46; color: #fff; font-weight: 600; font-size: 11.5px; text-decoration: none; }
+        .pub-cta:hover { background: #165437; }
       </style>
       <div class="wrap">
         ${!state.open ? `
@@ -1490,6 +1791,13 @@
                           : `<span style="color:#1d6b46;font-weight:500;">已在库中（${(state.matched.files || []).length} 个文件）</span>`)
                     : '<span>库中尚无，将新建</span>'}
                 </div>
+                ${state.meta.publisherUrl ? `
+                  <div style="margin-top:4px;">
+                    <a class="pub-link" href="${escapeAttr(state.meta.publisherUrl)}" target="_blank" rel="noopener noreferrer" title="在新标签页打开出版社原始正文页以直接拉取全文与补充材料">
+                      ↗ 出版社正文页${state.meta.journal ? `（${escapeHtml(truncateLabel(state.meta.journal, 22))}）` : ''}
+                    </a>
+                  </div>
+                ` : ''}
               </div>
               <div class="fold-bar" id="wisp-fold-list">
                 <span>${state.listFolded ? '▸' : '▾'} 候选文件（已选 ${checkedCount} / 共 ${totalCount}）</span>
@@ -1497,7 +1805,7 @@
               </div>
               ${!state.listFolded ? `
                 <div class="list">
-                  ${state.items.length === 0 ? `<div style="color:#78716c;font-size:11.5px;padding:3px 2px;">未直接露出下载链接，可将 PDF / 补充表 / 审稿意见链接粘贴或拖入下方：</div>` : ''}
+                  ${state.items.length === 0 ? `<div style="color:#78716c;font-size:11.5px;padding:3px 2px;">${state.meta.publisherUrl ? '当前页未直接露出文件直链，可点上方「↗ 出版社正文页」前往期刊页导入，或将链接粘贴 / 文件拖入下方：' : '未直接露出下载链接，可将 PDF / 补充表 / 审稿意见链接粘贴或拖入下方：'}</div>` : ''}
                   ${state.items.map((it, idx) => {
                     const b = roleBadge(it);
                     return `
@@ -1519,9 +1827,19 @@
                 <button class="btn" id="wisp-add-att" title="作为补充材料/同行评议加入">+附件</button>
                 <button class="btn" id="wisp-add-main" title="作为正文 PDF 加入">+正文</button>
                 <button class="btn" id="wisp-pick-file" title="选择本机已下载的 PDF / 补充表直接入库">📂</button>
-                <input type="file" id="wisp-file-input" multiple accept=".pdf,.xlsx,.xlsm,.csv,.tsv,.docx,.pptx,.zip,.gz,.txt,.md" style="display:none;" />
+                <input type="file" id="wisp-file-input" multiple accept=".pdf,.xlsx,.xlsm,.csv,.tsv,.docx,.pptx,.zip,.gz,.txt,.md,.png,.jpg,.jpeg,.gif,.tif,.tiff,.webp" style="display:none;" />
               </div>
               ${state.statusText ? `<div class="status">${escapeHtml(state.statusText)}</div>` : ''}
+              ${state.guideMode === 'interstitial' ? `
+                <div class="guide-box">
+                  <div>${state.meta.publisherUrl ? '该站点的文件下载需顶层浏览器验证才放行。建议在新标签页打开出版社正文页一键补齐附件，或在网页手动下载后拖入本面板（右上角 📋 可查看诊断日志）：' : '该站点的文件下载需顶层浏览器验证才放行。请在网页手动点击下载文件后直接拖入本面板或点「📂」入库（右上角 📋 可查看诊断日志）。'}</div>
+                  ${state.meta.publisherUrl ? `
+                    <a class="pub-cta" href="${escapeAttr(state.meta.publisherUrl)}" target="_blank" rel="noopener noreferrer">
+                      ↗ 在新标签页打开出版社正文页${state.meta.journal ? `（${escapeHtml(truncateLabel(state.meta.journal, 20))}）` : ''}
+                    </a>
+                  ` : ''}
+                </div>
+              ` : ''}
               <button class="btn btn-primary" id="wisp-send" ${state.busy || !state.online ? 'disabled' : ''}>
                 ${state.busy ? '正在拉取并写入…' : `一键送入 Wisp Study (${checkedCount})`}
               </button>

@@ -783,8 +783,9 @@ fn handle_connection(mut stream: TcpStream, req_lock: &Mutex<()>, mcp: &Arc<McpP
             Ok(val) => {
                 if !quiet {
                     println!(
-                        "[ingest] {} -> 保存 {} 个文件，跳过 {} 个，失败 {} 个",
+                        "[ingest] {} ({}) -> 保存 {} 个文件，跳过 {} 个，失败 {} 个",
                         val["paperTitle"].as_str().unwrap_or(""),
+                        if val["paperAdded"].as_bool() == Some(true) { "新建条目" } else { "已有条目" },
                         val["saved"].as_array().map_or(0, Vec::len),
                         val["skipped"].as_array().map_or(0, Vec::len),
                         val["failed"].as_array().map_or(0, Vec::len),
@@ -1781,6 +1782,14 @@ fn split_ext(name: &str) -> (&str, String) {
     (name, String::new())
 }
 
+fn is_download_interstitial_html(bytes: &[u8], hint: &str) -> bool {
+    if hint.to_ascii_lowercase().contains("preparing to download") {
+        return true;
+    }
+    let sample = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]).to_ascii_lowercase();
+    sample.contains("preparing to download") || sample.contains("cloudpmc-viewer-pow")
+}
+
 fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) -> std::result::Result<(String, String), String> {
     if bytes.is_empty() {
         return Err("文件为空（0 字节）".into());
@@ -1804,7 +1813,9 @@ fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) ->
             "返回的是图片而非 PDF（多半误抓了页面追踪像素或图标）".to_string()
         } else {
             let hint = html_title_or_snippet(bytes);
-            if hint.is_empty() {
+            if is_html_bytes(bytes) && is_download_interstitial_html(bytes, &hint) {
+                "站点返回「Preparing to download」下载准备页，未直接返回 PDF".into()
+            } else if hint.is_empty() {
                 "多半是阅读器外壳页、登录页或验证页".into()
             } else {
                 format!("返回内容：{hint}")
@@ -1813,6 +1824,9 @@ fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) ->
         return Err(format!("拿到的不是 PDF（{detail}）"));
     } else if is_html_bytes(bytes) {
         let hint = html_title_or_snippet(bytes);
+        if is_download_interstitial_html(bytes, &hint) {
+            return Err("拿到的不是文件而是站点「Preparing to download」下载准备页".into());
+        }
         return Err(format!(
             "拿到的不是文件而是 HTML 网页（{}）",
             if hint.is_empty() { "可能需要登录或二次点击下载".into() } else { format!("页面标题/片段：{hint}") }
@@ -2230,9 +2244,10 @@ fn log_ingest_run(req: &IngestRequest, result: &Value) {
     });
 
     let mut text = format!(
-        "============================================================\n[{ts}] [INGEST] 文献库「{}」 | {}\n页面: {} | DOI: {}\n",
+        "============================================================\n[{ts}] [INGEST] 文献库「{}」 | {} | 条目: {}\n页面: {} | DOI: {}\n",
         result["libraryName"].as_str().unwrap_or(""),
         result["paperTitle"].as_str().unwrap_or(""),
+        if result["paperAdded"].as_bool() == Some(true) { "新建入库" } else { "已在库中" },
         req.paper.url,
         req.paper.doi
     );
@@ -2314,12 +2329,17 @@ fn render_logs_html() -> String {
                 "<div class='card'><div class='head'><div><b>{title}</b> <span class='tag'>{ev}</span></div><div class='meta'>{ts}</div></div>"
             ));
             if !page_url.is_empty() {
+                let entry_tag = match e.get("paperAdded").and_then(Value::as_bool) {
+                    Some(true) => " · 条目：<b>新建入库</b>",
+                    Some(false) => " · 条目：已在库中",
+                    None => "",
+                };
                 cards.push_str(&format!(
                     "<div class='sub'>页面：<a href='{page_url}' target='_blank'>{page_url}</a>{}</div>",
                     if lib.is_empty() {
                         String::new()
                     } else {
-                        format!(" · 目标库：<b>{lib}</b> · 新增 {saved_n} / 跳过 {skip_n} / 异常 {fail_n}")
+                        format!(" · 目标库：<b>{lib}</b>{entry_tag} · 新增附件 {saved_n} / 跳过 {skip_n} / 异常 {fail_n}")
                     }
                 ));
             }
@@ -2333,6 +2353,8 @@ fn render_logs_html() -> String {
                     let ok = t["ok"].as_bool() == Some(true);
                     let st = t["httpStatus"].as_i64().unwrap_or(0);
                     let retries = t["retries"].as_u64().unwrap_or(0);
+                    let ct_raw = t["contentType"].as_str().unwrap_or("-");
+                    let is_html_ct = ct_raw.to_ascii_lowercase().contains("html");
                     let detail = format!(
                         "<div><code>{}</code></div>{}{}{}{}",
                         escape_html(t["requestedUrl"].as_str().unwrap_or("")),
@@ -2360,7 +2382,7 @@ fn render_logs_html() -> String {
                         },
                         if let Some(hp) = t["headPreview"].as_str()
                             && !hp.is_empty()
-                            && !ok
+                            && (!ok || is_html_ct)
                         {
                             format!("<div class='muted'>响应头/首部：<code>{}</code></div>", escape_html(hp))
                         } else {
@@ -2374,7 +2396,7 @@ fn render_logs_html() -> String {
                         escape_html(t["label"].as_str().unwrap_or("")),
                         escape_html(t["via"].as_str().unwrap_or("")),
                         if retries > 0 { format!("<br><span class='warn'>重试 {retries} 次</span>") } else { String::new() },
-                        escape_html(t["contentType"].as_str().unwrap_or("-")),
+                        escape_html(ct_raw),
                         t["sizeBytes"].as_u64().unwrap_or(0),
                         t["elapsedMs"].as_u64().unwrap_or(0),
                     ));
@@ -2570,6 +2592,23 @@ mod tests {
         );
         let html = b"<!DOCTYPE html><html><head><title>Cloudflare</title></head></html>";
         assert!(inspect_bytes("https://www.gastrojournal.org/article/S0016/pdfft", "main.pdf", html, true).is_err());
+        let pmc_interstitial = b"<!DOCTYPE html><html><head><title>Preparing to download ...</title></head><body></body></html>";
+        let pmc_pdf_err = inspect_bytes(
+            "https://pmc.ncbi.nlm.nih.gov/articles/PMC9729309/pdf/41467_2022_Article_35291.pdf",
+            "41467_2022_Article_35291.pdf",
+            pmc_interstitial,
+            true,
+        )
+        .unwrap_err();
+        assert!(pmc_pdf_err.contains("Preparing to download") && pmc_pdf_err.contains("下载准备页"), "{pmc_pdf_err}");
+        let pmc_xlsx_err = inspect_bytes(
+            "https://pmc.ncbi.nlm.nih.gov/articles/instance/9729309/bin/41467_2022_35291_MOESM4_ESM.xlsx",
+            "41467_2022_35291_MOESM4_ESM.xlsx",
+            pmc_interstitial,
+            false,
+        )
+        .unwrap_err();
+        assert!(pmc_xlsx_err.contains("Preparing to download") && pmc_xlsx_err.contains("下载准备页"), "{pmc_xlsx_err}");
         let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
         let png_err = inspect_bytes("https://sdfestaticassets.sciencedirectassets.com/1px.png", "1px.png", png, true).unwrap_err();
         assert!(png_err.contains("图片而非 PDF"), "{png_err}");
@@ -3269,6 +3308,104 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         mcp.shutdown_now();
         unsafe {
             std::env::remove_var("WISP_STUDY_HOME");
+        }
+        let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn pmc_interstitial_metadata_ingest_creates_entry_and_renders_diagnostic_logs() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let temp_home = std::env::temp_dir().join(format!("wisp-bridge-pmc-interstitial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_home);
+        std::fs::create_dir_all(&temp_home).unwrap();
+
+        let wisp_bin = build_mock_wisp_binary(&temp_home);
+        unsafe {
+            std::env::set_var("WISP_STUDY_HOME", &temp_home);
+            std::env::remove_var("WISP_BIN");
+            std::env::set_var("MOCK_WISP_CONTRACT", "1");
+        }
+        std::fs::write(
+            temp_home.join("cli.json"),
+            serde_json::to_vec_pretty(&json!({
+                "wisp": wisp_bin,
+                "appVersion": "0.26.0",
+                "contract": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mcp = Arc::new(McpPool::new(None, Duration::from_secs(10)));
+        let req_lock = Arc::new(Mutex::new(()));
+        let server_mcp = mcp.clone();
+        let server_lock = req_lock.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(2) {
+                let _ = handle_connection(stream, &server_lock, &server_mcp, true);
+            }
+        });
+
+        let payload = serde_json::to_vec(&json!({
+            "libraryId": "L-ibd",
+            "lookupMetadata": true,
+            "paper": {
+                "title": "New Paper From Browser",
+                "doi": "10.1038/s41586-026-00001-1",
+                "pmid": "36476645",
+                "url": "https://pmc.ncbi.nlm.nih.gov/articles/PMC9729309/",
+                "publisherUrl": "https://doi.org/10.1038/s41586-026-00001-1"
+            },
+            "files": [],
+            "clientTraces": [
+                {
+                    "ok": false,
+                    "label": "正文 PDF",
+                    "requestedUrl": "https://pmc.ncbi.nlm.nih.gov/articles/PMC9729309/pdf/main.pdf",
+                    "finalUrl": "https://pmc.ncbi.nlm.nih.gov/articles/PMC9729309/pdf/main.pdf",
+                    "via": "window.fetch",
+                    "httpStatus": 200,
+                    "contentType": "text/html; charset=utf-8",
+                    "sizeBytes": 148,
+                    "headPreview": "<!DOCTYPE html><html><head><title>Preparing to download ...</title></head>",
+                    "retries": 0,
+                    "elapsedMs": 85,
+                    "error": "站点返回「Preparing to download」下载准备页，未直接返回文件内容"
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        write!(
+            s1,
+            "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        s1.write_all(&payload).unwrap();
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).unwrap();
+        let body1: Value = serde_json::from_str(resp1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body1["ok"], true, "{body1}");
+        assert_eq!(body1["paperAdded"], true, "{body1}");
+        assert_eq!(body1["saved"].as_array().unwrap().len(), 0);
+        assert_eq!(body1["failed"].as_array().unwrap().len(), 0);
+
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        write!(s2, "GET /logs HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        assert!(resp2.contains("新建入库"), "{resp2}");
+        assert!(resp2.contains("FAIL"), "{resp2}");
+        assert!(resp2.contains("Preparing to download"), "{resp2}");
+
+        mcp.shutdown_now();
+        unsafe {
+            std::env::remove_var("WISP_STUDY_HOME");
+            std::env::remove_var("MOCK_WISP_CONTRACT");
         }
         let _ = std::fs::remove_dir_all(&temp_home);
     }
