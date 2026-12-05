@@ -2,7 +2,7 @@
 // @name         Wisp Study 内网全文与附件助手
 // @namespace    https://github.com/jarxunlai/wisp-bridge
 // @homepageURL  https://github.com/jarxunlai/wisp-bridge
-// @version      0.4.1
+// @version      0.4.2
 // @description  在期刊页面复用浏览器已验证的内网会话，一键将正文 PDF、补充材料（Supplement / 副表）与同行评议（Peer Review）送入本地 Wisp Study 文献库
 // @author       Wisp Study Local Bridge
 // @match        *://*/*
@@ -11,6 +11,7 @@
 // @grant        GM_xmlhttpRequest
 // @grant        GM_cookie
 // @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @connect      127.0.0.1
@@ -1205,8 +1206,9 @@
     return btoa(parts.join(''));
   }
 
-  // ---- Position Storage & Drag State ----
+  // ---- Position Storage, Display Preferences & Drag State ----
   const POS_KEY = 'wisp_bridge_pos_v2';
+  const PREFS_KEY = 'wisp_bridge_prefs_v1';
 
   function loadSavedPos() {
     try {
@@ -1227,11 +1229,125 @@
     } catch {}
   }
 
+  function normalizeSiteHost(hostname) {
+    return String(hostname || '').trim().toLowerCase().replace(/^www\./, '');
+  }
+
+  function currentSiteKey() {
+    const h = normalizeSiteHost(location.hostname);
+    if (h) return h;
+    return location.protocol === 'file:' ? 'file://local' : String(location.origin || 'local').toLowerCase();
+  }
+
+  function formatSiteLabel(siteKey) {
+    return siteKey === 'file://local' ? '本地文件页面' : siteKey;
+  }
+
+  function normalizeStoredSiteKey(raw) {
+    const s = String(raw || '').trim().toLowerCase();
+    if (!s) return '';
+    if (s === 'file://local' || s.includes('://')) return s;
+    return normalizeSiteHost(s);
+  }
+
+  function loadPrefs() {
+    const fallback = { globalAutoHide: false, disabledHosts: [] };
+    try {
+      const raw = typeof GM_getValue === 'function' ? GM_getValue(PREFS_KEY, '') : localStorage.getItem(PREFS_KEY);
+      if (!raw) return fallback;
+      const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      if (!parsed || typeof parsed !== 'object') return fallback;
+      const hosts = Array.isArray(parsed.disabledHosts)
+        ? Array.from(new Set(parsed.disabledHosts.map(normalizeStoredSiteKey).filter(Boolean)))
+        : [];
+      return {
+        globalAutoHide: Boolean(parsed.globalAutoHide),
+        disabledHosts: hosts
+      };
+    } catch {
+      return fallback;
+    }
+  }
+
+  let registeredMenuIds = [];
+
+  function updatePrefs(mutator) {
+    const next = loadPrefs();
+    mutator(next);
+    next.disabledHosts = Array.from(new Set((next.disabledHosts || []).map(normalizeStoredSiteKey).filter(Boolean)));
+    next.globalAutoHide = Boolean(next.globalAutoHide);
+    try {
+      const str = JSON.stringify(next);
+      if (typeof GM_setValue === 'function') {
+        GM_setValue(PREFS_KEY, str);
+      } else {
+        localStorage.setItem(PREFS_KEY, str);
+      }
+    } catch {}
+    syncMenuCommands();
+    return next;
+  }
+
+  function shouldAutoMount() {
+    const prefs = loadPrefs();
+    if (prefs.globalAutoHide) return false;
+    const site = currentSiteKey();
+    if (site && prefs.disabledHosts.includes(site)) return false;
+    return true;
+  }
+
+  function syncMenuCommands() {
+    if (typeof GM_registerMenuCommand !== 'function') return;
+    if (typeof GM_unregisterMenuCommand === 'function') {
+      for (const id of registeredMenuIds) {
+        try { GM_unregisterMenuCommand(id); } catch {}
+      }
+      registeredMenuIds = [];
+    } else if (registeredMenuIds.length > 0) {
+      return;
+    }
+
+    const pushCmd = (label, fn) => {
+      try {
+        const id = GM_registerMenuCommand(label, fn);
+        registeredMenuIds.push(id !== undefined ? id : label);
+      } catch {}
+    };
+
+    pushCmd('打开 / 显示 Wisp Study 入库面板', () => mountUi(true));
+
+    if (typeof GM_unregisterMenuCommand === 'function') {
+      const prefs = loadPrefs();
+      const site = currentSiteKey();
+      const siteDisabled = Boolean(site && prefs.disabledHosts.includes(site));
+      if (siteDisabled) {
+        pushCmd(`✓ 恢复在此网站自动显示 (${formatSiteLabel(site)})`, () => {
+          updatePrefs(p => { p.disabledHosts = p.disabledHosts.filter(h => h !== site); });
+          if (isScholarlyPage() || hostEl) mountUi(false);
+        });
+      }
+      if (prefs.globalAutoHide) {
+        pushCmd('✓ 恢复全局自动显示悬浮球', () => {
+          updatePrefs(p => { p.globalAutoHide = false; });
+          if (isScholarlyPage() || hostEl) mountUi(false);
+        });
+      }
+      if (prefs.disabledHosts.length > (siteDisabled ? 1 : 0)) {
+        pushCmd(`清空已禁用的网站列表 (${prefs.disabledHosts.length} 个)`, () => {
+          updatePrefs(p => { p.disabledHosts = []; });
+          if (isScholarlyPage() || hostEl) mountUi(false);
+        });
+      }
+    }
+  }
+
   // ---- Shadow DOM UI ----
   let hostEl = null;
   let pos = loadSavedPos();
   let state = {
     open: false,
+    closeMenuOpen: false,
+    closeScope: 'page',
     hiddenForPage: false,
     listFolded: false,
     online: false,
@@ -1250,13 +1366,8 @@
   function clampPos() {
     const vw = window.innerWidth || 1280;
     const vh = window.innerHeight || 800;
-    const w = state.open ? 320 : 38;
-    const h = state.open ? 260 : 38;
-    pos.right = Math.max(0, Math.min(vw - w - 6, pos.right));
-    pos.bottom = Math.max(8, Math.min(vh - Math.min(h, vh - 20), pos.bottom));
-    if (state.open) {
-      pos.right = Math.max(10, Math.min(vw - 330, pos.right));
-    }
+    pos.right = Math.max(0, Math.min(Math.max(0, vw - 44), pos.right));
+    pos.bottom = Math.max(8, Math.min(Math.max(8, vh - 46), pos.bottom));
   }
 
   function applyWrapPosition() {
@@ -1265,17 +1376,44 @@
     const wrap = shadow.querySelector('.wrap');
     if (!wrap) return;
     clampPos();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
     if (!state.open && pos.dock === 'right') {
       wrap.style.left = 'auto';
       wrap.style.right = '0px';
+      wrap.style.bottom = `${Math.round(pos.bottom)}px`;
     } else if (!state.open && pos.dock === 'left') {
       wrap.style.right = 'auto';
       wrap.style.left = '0px';
+      wrap.style.bottom = `${Math.round(pos.bottom)}px`;
+    } else if (state.open) {
+      const cardEl = shadow.querySelector('.card');
+      const cardH = (cardEl && cardEl.offsetHeight) || 320;
+      const effRight = Math.max(10, Math.min(Math.max(10, vw - 330), pos.right));
+      const effBottom = Math.max(10, Math.min(Math.max(10, vh - cardH - 10), pos.bottom));
+      wrap.style.left = 'auto';
+      wrap.style.right = `${Math.round(effRight)}px`;
+      wrap.style.bottom = `${Math.round(effBottom)}px`;
     } else {
       wrap.style.left = 'auto';
       wrap.style.right = `${Math.round(pos.right)}px`;
+      wrap.style.bottom = `${Math.round(pos.bottom)}px`;
     }
-    wrap.style.bottom = `${Math.round(pos.bottom)}px`;
+  }
+
+  function dockToNearestEdge() {
+    const vw = window.innerWidth || 1280;
+    state.open = false;
+    state.closeMenuOpen = false;
+    if (pos.right > vw / 2) {
+      pos.right = vw - 38;
+      pos.dock = 'left';
+    } else {
+      pos.right = 0;
+      pos.dock = 'right';
+    }
+    savePos(pos);
+    render();
   }
 
   function bindDrag(handleEl, onClickOnly) {
@@ -1295,14 +1433,23 @@
       startX = e.clientX;
       startY = e.clientY;
       const vw = window.innerWidth || 1280;
-      if (!state.open && pos.dock === 'left') {
+      const shadow = hostEl && hostEl._shadow;
+      const wrap = shadow && shadow.querySelector('.wrap');
+      if (state.open && wrap) {
+        const curR = parseFloat(wrap.style.right);
+        const curB = parseFloat(wrap.style.bottom);
+        origRight = Number.isFinite(curR) ? curR : pos.right;
+        origBottom = Number.isFinite(curB) ? curB : pos.bottom;
+      } else if (!state.open && pos.dock === 'left') {
         origRight = vw - 38;
+        origBottom = pos.bottom;
       } else if (!state.open && pos.dock === 'right') {
         origRight = 0;
+        origBottom = pos.bottom;
       } else {
         origRight = pos.right;
+        origBottom = pos.bottom;
       }
-      origBottom = pos.bottom;
       try { handleEl.setPointerCapture(e.pointerId); } catch {}
       e.preventDefault();
     });
@@ -1364,6 +1511,13 @@
   }
 
   function mountUi(forceOpen) {
+    if (!forceOpen && !shouldAutoMount()) {
+      if (hostEl) {
+        hostEl.remove();
+        hostEl = null;
+      }
+      return;
+    }
     if (!hostEl) {
       hostEl = document.createElement('div');
       hostEl.id = 'wisp-study-bridge-root';
@@ -1372,6 +1526,7 @@
       hostEl._shadow = shadow;
     }
     state.hiddenForPage = false;
+    state.closeMenuOpen = false;
     state.meta = collectMetadata();
     state.items = scanCandidates();
     saveRecentPaperCtx(state.meta, state.items.filter(x => x.kind === 'fulltext').map(x => x.url), state.selectedLibrary);
@@ -1687,6 +1842,11 @@
       return;
     }
 
+    const prefs = loadPrefs();
+    const siteKey = currentSiteKey();
+    const siteLabel = formatSiteLabel(siteKey);
+    const siteDisabled = Boolean(siteKey && prefs.disabledHosts.includes(siteKey));
+
     const checkedCount = state.items.filter(x => x.checked).length;
     const totalCount = state.items.length;
     let tipSummary = `识别到 ${totalCount} 个可抓文件`;
@@ -1695,11 +1855,12 @@
     } else if (!state.online) {
       tipSummary = '未连接本地 wisp_bridge';
     }
-    tipSummary += '\n点击展开面板 · 按住可任意拖动（拖到左右边缘自动贴边隐身）';
+    tipSummary += '\n左键展开面板 · 右键打开关闭/禁用选项 · 按住可拖动（拖到边缘自动贴边隐身）';
 
     const dotColor = !state.online ? '#a8a29e' : (state.matched ? '#1d8348' : '#2563eb');
     const toneColor = state.statusTone === 'ok' ? '#1d6b46' : state.statusTone === 'err' ? '#b91c1c' : state.statusTone === 'warn' ? '#b45309' : '#78716c';
     const dockClass = !state.open && pos.dock ? `dock-${pos.dock}` : '';
+    const meta = state.meta || {};
 
     shadow.innerHTML = `
       <style>
@@ -1724,10 +1885,14 @@
         .head-actions { display: flex; align-items: center; gap: 2px; }
         .icon-btn { border: none; background: transparent; color: #57534e; cursor: pointer; padding: 2px 6px; border-radius: 5px; font-size: 12px; line-height: 1.3; }
         .icon-btn:hover { background: #e7e5e0; color: #1c1917; }
+        .back-btn { font-size: 11.5px; font-weight: 500; padding: 2px 7px; color: #44403c; }
         .body { padding: 10px 11px; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; }
         .row { display: flex; align-items: center; gap: 6px; }
         select, input[type="text"] { flex: 1; min-width: 0; padding: 4px 7px; border: 1px solid #d6d3cd; border-radius: 6px; background: #fff; font-size: 12px; color: #1c1917; outline: none; }
         select:focus, input[type="text"]:focus { border-color: #1d6b46; }
+        .pref-banner { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 8px; border-radius: 6px; background: #fef3c7; border: 1px solid #fde68a; color: #92400e; font-size: 11px; line-height: 1.35; }
+        .link-btn { border: none; background: transparent; color: #1d6b46; font-size: 11px; font-weight: 600; cursor: pointer; padding: 0; flex: none; text-decoration: underline; }
+        .link-btn:hover { color: #165437; }
         .meta-box { padding: 6px 8px; border-radius: 7px; background: #f1efe9; font-size: 11.5px; line-height: 1.4; color: #44403c; }
         .meta-title { font-weight: 600; color: #1c1917; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
         .pub-link { display: inline-flex; align-items: center; gap: 3px; color: #1d6b46; font-weight: 600; text-decoration: none; font-size: 11.5px; }
@@ -1750,6 +1915,29 @@
         .guide-box { padding: 7px 8px; border-radius: 7px; background: #fffbeb; border: 1px solid #fde68a; color: #78350f; font-size: 11.5px; line-height: 1.45; display: flex; flex-direction: column; gap: 6px; }
         .pub-cta { display: block; text-align: center; padding: 5px 8px; border-radius: 6px; background: #1d6b46; color: #fff; font-weight: 600; font-size: 11.5px; text-decoration: none; }
         .pub-cta:hover { background: #165437; }
+        .quick-fold-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .quick-fold-btn { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 7px 9px; border-radius: 8px; border: 1px solid #cfded6; background: #f2f8f5; color: #1c1917; cursor: pointer; text-align: left; transition: background 0.15s, border-color 0.15s; }
+        .quick-fold-btn:hover { background: #e6f2ec; border-color: #1d6b46; }
+        .qf-title { font-size: 12px; font-weight: 600; color: #1d6b46; }
+        .qf-sub { font-size: 10.5px; color: #57534e; }
+        .hide-box { padding: 9px 10px; border-radius: 9px; background: #f1efe9; border: 1px solid #e4e1da; display: flex; flex-direction: column; gap: 6px; }
+        .hide-box-title { font-weight: 600; font-size: 12px; color: #1c1917; margin-bottom: 1px; }
+        .scope-opt { display: flex; align-items: flex-start; gap: 7px; padding: 6px 8px; border-radius: 7px; border: 1px solid transparent; background: rgba(255,255,255,0.55); cursor: pointer; transition: background 0.14s, border-color 0.14s; }
+        .scope-opt:hover { background: #fff; }
+        .scope-opt.active { background: #fff; border-color: #1d6b46; box-shadow: 0 1px 3px rgba(0,0,0,0.04); }
+        .scope-opt input[type="radio"] { margin: 2px 0 0 0; accent-color: #1d6b46; cursor: pointer; flex: none; }
+        .scope-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
+        .scope-name { font-size: 12px; font-weight: 500; color: #1c1917; display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+        .scope-desc { font-size: 10.5px; color: #78716c; line-height: 1.35; }
+        .host-pill { display: inline-block; max-width: 176px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0 5px; border-radius: 4px; background: #e7e5e0; color: #44403c; font-size: 10.5px; font-weight: 500; }
+        .hide-actions { display: flex; align-items: center; gap: 6px; margin-top: 3px; }
+        .btn-hide-confirm { background: #44403c; border-color: #44403c; color: #fff; font-weight: 600; }
+        .btn-hide-confirm:hover { background: #292524; border-color: #292524; }
+        .disabled-summary { padding: 7px 8px; border-radius: 7px; background: #fff; border: 1px solid #e7e5e0; font-size: 11px; color: #57534e; display: flex; flex-direction: column; gap: 5px; }
+        .host-chips { display: flex; flex-wrap: wrap; gap: 4px; }
+        .host-chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px; background: #f1efe9; color: #44403c; font-size: 10.5px; }
+        .chip-del { border: none; background: transparent; color: #78716c; cursor: pointer; padding: 0 1px; font-size: 12px; line-height: 1; }
+        .chip-del:hover { color: #b91c1c; }
       </style>
       <div class="wrap">
         ${!state.open ? `
@@ -1757,6 +1945,73 @@
             <span class="mini-dot"></span>
             <span class="mini-w">W</span>
             ${checkedCount > 0 ? `<span class="mini-count">${checkedCount}</span>` : ''}
+          </div>
+        ` : state.closeMenuOpen ? `
+          <div class="card" id="wisp-close-card">
+            <div class="head" id="wisp-drag-head" title="按住此处可任意拖动面板位置">
+              <div class="head-title"><span class="grip">⠿</span><span class="dot"></span><span>关闭与隐藏选项</span></div>
+              <div class="head-actions">
+                <button type="button" class="icon-btn back-btn" id="wisp-close-back" title="返回入库面板 (Esc)">← 返回</button>
+              </div>
+            </div>
+            <div class="body">
+              <div class="quick-fold-grid">
+                <button type="button" class="quick-fold-btn" id="wisp-opt-collapse">
+                  <span class="qf-title">— 收起为小圆标</span>
+                  <span class="qf-sub">保留悬浮球，随时点开</span>
+                </button>
+                <button type="button" class="quick-fold-btn" id="wisp-opt-dock">
+                  <span class="qf-title">⇥ 贴边半隐身</span>
+                  <span class="qf-sub">吸附侧边不遮挡视线</span>
+                </button>
+              </div>
+              <div class="hide-box">
+                <div class="hide-box-title">隐藏悬浮球</div>
+                <label class="scope-opt ${state.closeScope === 'page' ? 'active' : ''}">
+                  <input type="radio" name="wisp-close-scope" value="page" ${state.closeScope === 'page' ? 'checked' : ''} />
+                  <div class="scope-text">
+                    <div class="scope-name">本次关闭直到下次访问</div>
+                    <div class="scope-desc">仅当前页隐藏，刷新或新开文献页自动恢复</div>
+                  </div>
+                </label>
+                <label class="scope-opt ${state.closeScope === 'site' ? 'active' : ''}">
+                  <input type="radio" name="wisp-close-scope" value="site" ${state.closeScope === 'site' ? 'checked' : ''} />
+                  <div class="scope-text">
+                    <div class="scope-name"><span>当前网站禁用</span><span class="host-pill" title="${escapeAttr(siteLabel)}">${escapeHtml(truncateLabel(siteLabel, 28))}</span></div>
+                    <div class="scope-desc">不再在此网站自动显示（可在油猴菜单开启）</div>
+                  </div>
+                </label>
+                <label class="scope-opt ${state.closeScope === 'global' ? 'active' : ''}">
+                  <input type="radio" name="wisp-close-scope" value="global" ${state.closeScope === 'global' ? 'checked' : ''} />
+                  <div class="scope-text">
+                    <div class="scope-name">永久禁用</div>
+                    <div class="scope-desc">所有网页均不自动显示（可在油猴菜单开启）</div>
+                  </div>
+                </label>
+                <div class="hide-actions">
+                  <button type="button" class="btn" id="wisp-close-cancel" style="flex:1;padding:6px 8px;">取消</button>
+                  <button type="button" class="btn btn-hide-confirm" id="wisp-close-confirm" style="flex:2;padding:6px 10px;">隐藏悬浮球</button>
+                </div>
+              </div>
+              ${(prefs.globalAutoHide || prefs.disabledHosts.length > 0) ? `
+                <div class="disabled-summary">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                    <span>${prefs.globalAutoHide ? '当前已开启永久禁用' : `已禁用 ${prefs.disabledHosts.length} 个网站自动显示`}</span>
+                    <button type="button" class="link-btn" id="wisp-reset-prefs">全部恢复</button>
+                  </div>
+                  ${prefs.disabledHosts.length > 0 ? `
+                    <div class="host-chips">
+                      ${prefs.disabledHosts.map(h => `
+                        <span class="host-chip">
+                          <span>${escapeHtml(truncateLabel(formatSiteLabel(h), 24))}</span>
+                          <button type="button" class="chip-del" data-host="${escapeAttr(h)}" title="恢复此网站自动显示">×</button>
+                        </span>
+                      `).join('')}
+                    </div>
+                  ` : ''}
+                </div>
+              ` : ''}
+            </div>
           </div>
         ` : `
           <div class="card" id="wisp-dropzone">
@@ -1766,11 +2021,17 @@
                 <button class="icon-btn" id="wisp-logs" title="记录当前页扫描快照并打开诊断日志页">📋</button>
                 <button class="icon-btn" id="wisp-rescan" title="展开网页补充材料区域后重新扫描">↻</button>
                 <button class="icon-btn" id="wisp-dock" title="折叠并贴边半隐身">⇥</button>
-                <button class="icon-btn" id="wisp-collapse" title="折叠为小圆标 (Esc)">—</button>
-                <button class="icon-btn" id="wisp-hide" title="在本页彻底隐藏（可通过油猴菜单重新打开）">✕</button>
+                <button class="icon-btn" id="wisp-collapse" title="收起为小圆标 (Esc)">—</button>
+                <button class="icon-btn" id="wisp-hide" title="关闭与隐藏选项">✕</button>
               </div>
             </div>
             <div class="body">
+              ${(prefs.globalAutoHide || siteDisabled) ? `
+                <div class="pref-banner">
+                  <span>${prefs.globalAutoHide && siteDisabled ? '已全局及本站禁用自动显示' : prefs.globalAutoHide ? '已开启「永久禁用自动显示」' : '已在此网站禁用自动显示'}</span>
+                  <button type="button" class="link-btn" id="wisp-restore-auto">恢复自动显示</button>
+                </div>
+              ` : ''}
               <div class="row">
                 <span style="color:#57534e;flex:none;">目标库</span>
                 <select id="wisp-lib" ${!state.libraries.length ? 'disabled' : ''}>
@@ -1780,9 +2041,9 @@
                 </select>
               </div>
               <div class="meta-box">
-                <div class="meta-title">${escapeHtml(state.meta.title || '（未识别标题）')}</div>
+                <div class="meta-title">${escapeHtml(meta.title || '（未识别标题）')}</div>
                 <div style="margin-top:2px;color:#78716c;">
-                  ${state.meta.doi ? `DOI: ${escapeHtml(state.meta.doi)}` : state.meta.pmid ? `PMID: ${escapeHtml(state.meta.pmid)}` : '无 DOI / PMID'}
+                  ${meta.doi ? `DOI: ${escapeHtml(meta.doi)}` : meta.pmid ? `PMID: ${escapeHtml(meta.pmid)}` : '无 DOI / PMID'}
                   · ${state.matched
                     ? (state.matched.inTrash
                         ? `<span style="color:#b91c1c;font-weight:500;">已在回收站中（请先恢复）</span>`
@@ -1791,10 +2052,10 @@
                           : `<span style="color:#1d6b46;font-weight:500;">已在库中（${(state.matched.files || []).length} 个文件）</span>`)
                     : '<span>库中尚无，将新建</span>'}
                 </div>
-                ${state.meta.publisherUrl ? `
+                ${meta.publisherUrl ? `
                   <div style="margin-top:4px;">
-                    <a class="pub-link" href="${escapeAttr(state.meta.publisherUrl)}" target="_blank" rel="noopener noreferrer" title="在新标签页打开出版社原始正文页以直接拉取全文与补充材料">
-                      ↗ 出版社正文页${state.meta.journal ? `（${escapeHtml(truncateLabel(state.meta.journal, 22))}）` : ''}
+                    <a class="pub-link" href="${escapeAttr(meta.publisherUrl)}" target="_blank" rel="noopener noreferrer" title="在新标签页打开出版社原始正文页以直接拉取全文与补充材料">
+                      ↗ 出版社正文页${meta.journal ? `（${escapeHtml(truncateLabel(meta.journal, 22))}）` : ''}
                     </a>
                   </div>
                 ` : ''}
@@ -1805,7 +2066,7 @@
               </div>
               ${!state.listFolded ? `
                 <div class="list">
-                  ${state.items.length === 0 ? `<div style="color:#78716c;font-size:11.5px;padding:3px 2px;">${state.meta.publisherUrl ? '当前页未直接露出文件直链，可点上方「↗ 出版社正文页」前往期刊页导入，或将链接粘贴 / 文件拖入下方：' : '未直接露出下载链接，可将 PDF / 补充表 / 审稿意见链接粘贴或拖入下方：'}</div>` : ''}
+                  ${state.items.length === 0 ? `<div style="color:#78716c;font-size:11.5px;padding:3px 2px;">${meta.publisherUrl ? '当前页未直接露出文件直链，可点上方「↗ 出版社正文页」前往期刊页导入，或将链接粘贴 / 文件拖入下方：' : '未直接露出下载链接，可将 PDF / 补充表 / 审稿意见链接粘贴或拖入下方：'}</div>` : ''}
                   ${state.items.map((it, idx) => {
                     const b = roleBadge(it);
                     return `
@@ -1832,10 +2093,10 @@
               ${state.statusText ? `<div class="status">${escapeHtml(state.statusText)}</div>` : ''}
               ${state.guideMode === 'interstitial' ? `
                 <div class="guide-box">
-                  <div>${state.meta.publisherUrl ? '该站点的文件下载需顶层浏览器验证才放行。建议在新标签页打开出版社正文页一键补齐附件，或在网页手动下载后拖入本面板（右上角 📋 可查看诊断日志）：' : '该站点的文件下载需顶层浏览器验证才放行。请在网页手动点击下载文件后直接拖入本面板或点「📂」入库（右上角 📋 可查看诊断日志）。'}</div>
-                  ${state.meta.publisherUrl ? `
-                    <a class="pub-cta" href="${escapeAttr(state.meta.publisherUrl)}" target="_blank" rel="noopener noreferrer">
-                      ↗ 在新标签页打开出版社正文页${state.meta.journal ? `（${escapeHtml(truncateLabel(state.meta.journal, 20))}）` : ''}
+                  <div>${meta.publisherUrl ? '该站点的文件下载需顶层浏览器验证才放行。建议在新标签页打开出版社正文页一键补齐附件，或在网页手动下载后拖入本面板（右上角 📋 可查看诊断日志）：' : '该站点的文件下载需顶层浏览器验证才放行。请在网页手动点击下载文件后直接拖入本面板或点「📂」入库（右上角 📋 可查看诊断日志）。'}</div>
+                  ${meta.publisherUrl ? `
+                    <a class="pub-cta" href="${escapeAttr(meta.publisherUrl)}" target="_blank" rel="noopener noreferrer">
+                      ↗ 在新标签页打开出版社正文页${meta.journal ? `（${escapeHtml(truncateLabel(meta.journal, 20))}）` : ''}
                     </a>
                   ` : ''}
                 </div>
@@ -1855,33 +2116,120 @@
     if (miniBtn) {
       bindDrag(miniBtn, () => {
         state.open = true;
+        state.closeMenuOpen = false;
         render();
         refreshStatus();
       });
+      miniBtn.oncontextmenu = e => {
+        e.preventDefault();
+        const latestPrefs = loadPrefs();
+        const curSite = currentSiteKey();
+        state.closeScope = (curSite && latestPrefs.disabledHosts.includes(curSite))
+          ? 'site'
+          : (latestPrefs.globalAutoHide ? 'global' : 'page');
+        state.open = true;
+        state.closeMenuOpen = true;
+        render();
+      };
     }
     const dragHead = shadow.getElementById('wisp-drag-head');
     if (dragHead) bindDrag(dragHead, null);
 
     const collapseBtn = shadow.getElementById('wisp-collapse');
-    if (collapseBtn) collapseBtn.onclick = () => { state.open = false; render(); };
+    if (collapseBtn) collapseBtn.onclick = () => { state.open = false; state.closeMenuOpen = false; render(); };
 
     const dockBtn = shadow.getElementById('wisp-dock');
-    if (dockBtn) dockBtn.onclick = () => {
-      const vw = window.innerWidth || 1280;
-      state.open = false;
-      if (pos.right > vw / 2) {
-        pos.right = vw - 38;
-        pos.dock = 'left';
-      } else {
-        pos.right = 0;
-        pos.dock = 'right';
-      }
-      savePos(pos);
-      render();
-    };
+    if (dockBtn) dockBtn.onclick = dockToNearestEdge;
 
     const hideBtn = shadow.getElementById('wisp-hide');
-    if (hideBtn) hideBtn.onclick = () => { state.open = false; state.hiddenForPage = true; render(); };
+    if (hideBtn) {
+      hideBtn.onclick = () => {
+        const latestPrefs = loadPrefs();
+        const curSite = currentSiteKey();
+        state.closeScope = (curSite && latestPrefs.disabledHosts.includes(curSite))
+          ? 'site'
+          : (latestPrefs.globalAutoHide ? 'global' : 'page');
+        state.closeMenuOpen = true;
+        render();
+      };
+    }
+
+    const closeBackBtn = shadow.getElementById('wisp-close-back');
+    if (closeBackBtn) closeBackBtn.onclick = () => { state.closeMenuOpen = false; render(); };
+
+    const closeCancelBtn = shadow.getElementById('wisp-close-cancel');
+    if (closeCancelBtn) closeCancelBtn.onclick = () => { state.closeMenuOpen = false; render(); };
+
+    const optCollapseBtn = shadow.getElementById('wisp-opt-collapse');
+    if (optCollapseBtn) optCollapseBtn.onclick = () => { state.open = false; state.closeMenuOpen = false; render(); };
+
+    const optDockBtn = shadow.getElementById('wisp-opt-dock');
+    if (optDockBtn) optDockBtn.onclick = dockToNearestEdge;
+
+    shadow.querySelectorAll('input[name="wisp-close-scope"]').forEach(el => {
+      el.onchange = e => {
+        state.closeScope = e.target.value;
+        render();
+      };
+    });
+
+    const closeConfirmBtn = shadow.getElementById('wisp-close-confirm');
+    if (closeConfirmBtn) {
+      closeConfirmBtn.onclick = () => {
+        if (state.closeScope === 'site') {
+          const sKey = currentSiteKey();
+          if (sKey) {
+            updatePrefs(p => {
+              if (!p.disabledHosts.includes(sKey)) p.disabledHosts.push(sKey);
+            });
+          }
+        } else if (state.closeScope === 'global') {
+          updatePrefs(p => { p.globalAutoHide = true; });
+        }
+        state.open = false;
+        state.closeMenuOpen = false;
+        state.hiddenForPage = true;
+        render();
+      };
+    }
+
+    const restoreAutoBtn = shadow.getElementById('wisp-restore-auto');
+    if (restoreAutoBtn) {
+      restoreAutoBtn.onclick = () => {
+        const sKey = currentSiteKey();
+        updatePrefs(p => {
+          p.globalAutoHide = false;
+          if (sKey) p.disabledHosts = p.disabledHosts.filter(h => h !== sKey);
+        });
+        render();
+      };
+    }
+
+    const resetPrefsBtn = shadow.getElementById('wisp-reset-prefs');
+    if (resetPrefsBtn) {
+      resetPrefsBtn.onclick = () => {
+        updatePrefs(p => {
+          p.globalAutoHide = false;
+          p.disabledHosts = [];
+        });
+        state.closeScope = 'page';
+        render();
+      };
+    }
+
+    shadow.querySelectorAll('.chip-del').forEach(el => {
+      el.onclick = e => {
+        const targetHost = e.currentTarget.dataset.host;
+        if (!targetHost) return;
+        updatePrefs(p => {
+          p.disabledHosts = p.disabledHosts.filter(h => h !== targetHost);
+        });
+        if (targetHost === currentSiteKey() && state.closeScope === 'site') {
+          state.closeScope = 'page';
+        }
+        render();
+      };
+    });
 
     const foldListBtn = shadow.getElementById('wisp-fold-list');
     if (foldListBtn) foldListBtn.onclick = () => { state.listFolded = !state.listFolded; render(); };
@@ -1963,26 +2311,38 @@
     return escapeHtml(s).replace(/'/g, '&#39;');
   }
 
+  function barePageUrl(href) {
+    return String(href || '').split('#')[0];
+  }
+
   window.addEventListener('resize', () => {
     if (hostEl) applyWrapPosition();
   });
   window.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && state.open) {
-      state.open = false;
+    if (e.key === 'Escape' && state.open && !state.hiddenForPage) {
+      if (state.closeMenuOpen) {
+        state.closeMenuOpen = false;
+      } else {
+        state.open = false;
+      }
       render();
     }
   });
 
-  GM_registerMenuCommand('打开 / 显示 Wisp Study 入库面板', () => mountUi(true));
+  syncMenuCommands();
 
-  let lastHref = location.href;
-  if (isScholarlyPage()) {
+  let lastBareHref = barePageUrl(location.href);
+  if (isScholarlyPage() && shouldAutoMount()) {
     setTimeout(() => mountUi(false), 600);
   }
   setInterval(() => {
-    if (location.href !== lastHref) {
-      lastHref = location.href;
-      if (isScholarlyPage()) {
+    const curBare = barePageUrl(location.href);
+    if (curBare !== lastBareHref) {
+      lastBareHref = curBare;
+      syncMenuCommands();
+      if (isScholarlyPage() && shouldAutoMount()) {
+        state.open = false;
+        state.closeMenuOpen = false;
         setTimeout(() => mountUi(false), 800);
       } else if (hostEl) {
         hostEl.remove();
