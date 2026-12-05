@@ -964,12 +964,24 @@ fn clean_title_for_find(raw: &str, has_id: bool) -> String {
     let low = t.to_ascii_lowercase();
     let generic = matches!(
         low.as_str(),
-        "pdf" | "pdf document" | "document" | "untitled" | "article" | "sciencedirect" | "wiley online library" | "just a moment..."
+        "pdf"
+            | "pdf document"
+            | "document"
+            | "untitled"
+            | "article"
+            | "sciencedirect"
+            | "wiley online library"
+            | "just a moment..."
+            | "微信公众平台"
+            | "环境异常"
+            | "验证"
     );
     if generic {
         return String::new();
     }
-    if !has_id && t.chars().count() < 6 {
+    let has_cjk = t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
+    let min_chars = if has_cjk { 2 } else { 6 };
+    if !has_id && t.chars().count() < min_chars {
         return String::new();
     }
     t
@@ -1087,7 +1099,7 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
 
     let staging = TempStagingDir::create()?;
     let mut staged_list: Vec<StagedFile> = Vec::new();
-    let mut staged_main_name: Option<String> = None;
+    let mut staged_main: Option<(String, String)> = None;
     let mut saved = Vec::new();
     let mut skipped = Vec::new();
     let mut failed = Vec::new();
@@ -1110,7 +1122,9 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
         };
 
         let want_main = item.kind == "fulltext";
-        let (clean_name, format) = match inspect_bytes(&item.url, &item.file_name, &bytes, want_main) {
+        let req_ext = split_ext(&item.file_name).1;
+        let is_text_main_req = want_main && matches!(req_ext.as_str(), "md" | "markdown" | "txt");
+        let (clean_name, format) = match inspect_bytes(&item.url, &item.file_name, &bytes, want_main && !is_text_main_req) {
             Ok(pair) => pair,
             Err(reason) => {
                 failed.push(json!({"url": item.url, "fileName": item.file_name, "reason": reason}));
@@ -1118,17 +1132,22 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
             }
         };
 
-        // Keep single-main-PDF behavior: `wisp add_files` does not auto-demote a second `fulltext`, so filter here.
-        if want_main && format == "pdf" {
-            if let Some(existing_main) = &main_entry {
+        let is_fulltext_fmt = matches!(format.as_str(), "pdf" | "md");
+        // Keep single-main-fulltext behavior: `wisp add_files` does not auto-demote a second `fulltext`, so filter here.
+        if want_main && is_fulltext_fmt {
+            if let Some(existing_main) = &main_entry
+                && (existing_main["format"].as_str() == Some(format.as_str()) || format == "pdf")
+            {
                 skipped.push(existing_main.clone());
                 continue;
             }
-            if let Some(prev_main) = &staged_main_name {
+            if let Some((prev_main, prev_fmt)) = &staged_main
+                && (prev_fmt == &format || format == "pdf")
+            {
                 skipped.push(json!({
                     "fileName": prev_main,
                     "kind": "fulltext",
-                    "format": "pdf",
+                    "format": prev_fmt,
                     "sizeBytes": bytes.len(),
                     "note": "",
                 }));
@@ -1136,13 +1155,17 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
             }
         }
 
-        let actual_kind = if want_main && main_entry.is_none() && staged_main_name.is_none() && format == "pdf" {
+        let actual_kind = if want_main && main_entry.is_none() && staged_main.is_none() && is_fulltext_fmt {
             "fulltext"
         } else {
             "supplement"
         };
         let save_name = if actual_kind == "fulltext" {
-            main_pdf_name_from_paper(&paper)
+            if format == "pdf" {
+                main_pdf_name_from_paper(&paper)
+            } else {
+                main_md_name_from_paper(&paper, &clean_name, &format)
+            }
         } else {
             clean_name
         };
@@ -1170,7 +1193,7 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
         }
 
         if actual_kind == "fulltext" {
-            staged_main_name = Some(save_name.clone());
+            staged_main = Some((save_name.clone(), format.clone()));
         }
         staged_list.push(StagedFile {
             temp_path,
@@ -1409,6 +1432,26 @@ fn main_pdf_name_from_paper(paper: &Value) -> String {
         .collect();
     let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
     format!("{}.pdf", if clean.is_empty() { "全文".to_string() } else { truncate_chars(&clean, 80) })
+}
+
+fn main_md_name_from_paper(paper: &Value, fallback_name: &str, ext: &str) -> String {
+    let title = paper["title"].as_str().unwrap_or("").trim();
+    let clean: String = title
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.is_empty() {
+        fallback_name.to_string()
+    } else {
+        format!("{}.{ext}", truncate_chars(&clean, 80))
+    }
 }
 
 fn strip_markup(raw: &str) -> String {
@@ -1845,6 +1888,9 @@ fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) ->
         "webp".into()
     } else if bytes.starts_with(b"\x1f\x8b") {
         "gz".into()
+    } else if matches!(ext.as_str(), "md" | "markdown") {
+        std::str::from_utf8(bytes).map_err(|_| "Markdown 文件不是有效的 UTF-8 文本".to_string())?;
+        "md".into()
     } else if !ext.is_empty() {
         ext
     } else if std::str::from_utf8(&bytes[..bytes.len().min(4096)]).is_ok() {
@@ -1855,7 +1901,7 @@ fn inspect_bytes(url: &str, given_name: &str, bytes: &[u8], expect_pdf: bool) ->
 
     let generic = matches!(
         raw_stem.to_ascii_lowercase().as_str(),
-        "" | "download" | "file" | "content" | "pdf" | "pdfft" | "epdf" | "attachment"
+        "" | "download" | "file" | "content" | "pdf" | "pdfft" | "epdf" | "attachment" | "640" | "0"
     );
     let stem = if generic {
         let host = url_host(url);
@@ -1916,6 +1962,8 @@ fn source_label(file_url: &str, page_url: &str) -> String {
         "PLOS".into()
     } else if h.ends_with("arxiv.org") {
         "arXiv".into()
+    } else if h.ends_with("weixin.qq.com") || h.ends_with("qpic.cn") {
+        "微信公众号".into()
     } else {
         url_host(target)
     }
@@ -1948,6 +1996,12 @@ fn infer_note(item: &IncomingFile, save_name: &str, format: &str, source: &str, 
         "同行评议"
     } else if is_table_format(format) {
         "补充表格"
+    } else if item.role_hint == "wechat_figure" {
+        "推文配图"
+    } else if item.role_hint == "figure" {
+        "补充图片"
+    } else if item.role_hint == "wechat_article" {
+        "微信推文原文"
     } else {
         "补充材料"
     };
@@ -1970,6 +2024,8 @@ fn infer_note(item: &IncomingFile, save_name: &str, format: &str, source: &str, 
                 | "xlsx"
                 | "zip"
                 | "正文 pdf"
+                | "微信推文全文"
+                | "微信公众号全文"
                 | "supplementary data"
                 | "supplementary material"
                 | "supplementary materials"
@@ -2620,6 +2676,15 @@ mod tests {
         );
         let docx = minimal_zip(&[("word/document.xml", b"<w:document/>")]);
         assert_eq!(inspect_bytes("https://oup.silverchair-cdn.com/supp.docx", "supp.docx", &docx, false).unwrap(), ("supp.docx".into(), "docx".into()));
+
+        let md = "# 微信学习法\n\n使用 Seurat 进行单细胞聚类。".as_bytes();
+        assert_eq!(
+            inspect_bytes("https://mp.weixin.qq.com/s/test1", "微信学习法.md", md, false).unwrap(),
+            ("微信学习法.md".into(), "md".into())
+        );
+        assert!(inspect_bytes("https://mp.weixin.qq.com/s/test1", "微信学习法.md", b"\xff\xfe\xfd", false).is_err());
+        assert_eq!(clean_title_for_find("微信学习法", false), "微信学习法");
+        assert_eq!(clean_title_for_find("微信公众平台", false), "");
     }
 
     #[test]
@@ -3406,6 +3471,177 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         unsafe {
             std::env::remove_var("WISP_STUDY_HOME");
             std::env::remove_var("MOCK_WISP_CONTRACT");
+        }
+        let _ = std::fs::remove_dir_all(&temp_home);
+    }
+
+    #[test]
+    fn wechat_article_markdown_fulltext_and_figures_end_to_end() {
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        unsafe {
+            std::env::remove_var("WISP_STUDY_HOME");
+        }
+
+        let Ok(real_wisp) = resolve_wisp_binary(None) else {
+            println!("Skipping WeChat real wisp test: no local wisp installation found.");
+            return;
+        };
+        let Ok(ver_out) = Command::new(&real_wisp.path).arg("version").output() else { return };
+        let Ok(ver_json) = serde_json::from_slice::<Value>(&ver_out.stdout) else { return };
+        if ver_json["contract"].as_u64() != Some(u64::from(SUPPORTED_CONTRACT)) {
+            return;
+        }
+
+        let temp_home = std::env::temp_dir().join(format!("wisp-bridge-wechat-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&temp_home);
+        let temp_data = temp_home.join("data");
+        std::fs::create_dir_all(&temp_data).unwrap();
+
+        std::fs::write(
+            temp_home.join("settings.json"),
+            serde_json::to_vec_pretty(&json!({ "dataDir": temp_data })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            temp_home.join("cli.json"),
+            serde_json::to_vec_pretty(&json!({
+                "wisp": real_wisp.path,
+                "appVersion": ver_json["appVersion"],
+                "contract": SUPPORTED_CONTRACT
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        unsafe {
+            std::env::set_var("WISP_STUDY_HOME", &temp_home);
+        }
+
+        let create_out = Command::new(&real_wisp.path)
+            .args(["create_library", "--name", "公众号精选", "--topic", "Bioinformatics", "--color", "green"])
+            .output()
+            .unwrap();
+        assert!(create_out.status.success());
+        let created_lib: Value = serde_json::from_slice(&create_out.stdout).unwrap();
+        let lib_id = created_lib["id"].as_str().unwrap().to_string();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mcp = Arc::new(McpPool::new(None, Duration::from_secs(30)));
+        let req_lock = Arc::new(Mutex::new(()));
+        let server_mcp = mcp.clone();
+        let server_lock = req_lock.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten().take(3) {
+                let _ = handle_connection(stream, &server_lock, &server_mcp, true);
+            }
+        });
+
+        let md_body = "# 微信学习法\n\n- **来源**：微信公众号 · 生信技能树\n- **作者**：xuzhougeng\n\n---\n\n## 核心流程\n\n```r\nlibrary(Seurat)\nobj <- RunUMAP(obj, dims = 1:30)\n```\n";
+        let png_1x1 = decode_base64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==").unwrap();
+
+        let payload = serde_json::to_vec(&json!({
+            "libraryId": lib_id,
+            "lookupMetadata": false,
+            "paper": {
+                "title": "微信学习法",
+                "authors": "xuzhougeng",
+                "journal": "微信公众号 · 生信技能树",
+                "year": 2026,
+                "url": "https://mp.weixin.qq.com/s/test_wechat_01",
+                "abstractText": "微信公众号生物信息学方法推文解析与归档。"
+            },
+            "files": [
+                {
+                    "url": "https://mp.weixin.qq.com/s/test_wechat_01",
+                    "fileName": "微信学习法.md",
+                    "kind": "fulltext",
+                    "roleHint": "wechat_article",
+                    "linkText": "微信推文全文",
+                    "dataBase64": encode_b64(md_body.as_bytes())
+                },
+                {
+                    "url": "https://mmbiz.qpic.cn/mmbiz_png/demo123/640?wx_fmt=png",
+                    "fileName": "fig-01.png",
+                    "kind": "supplement",
+                    "roleHint": "wechat_figure",
+                    "linkText": "图1 流程概览",
+                    "dataBase64": encode_b64(&png_1x1)
+                }
+            ]
+        }))
+        .unwrap();
+
+        let mut s1 = TcpStream::connect(addr).unwrap();
+        write!(
+            s1,
+            "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        s1.write_all(&payload).unwrap();
+        let mut resp1 = String::new();
+        s1.read_to_string(&mut resp1).unwrap();
+        let body1: Value = serde_json::from_str(resp1.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body1["ok"], true, "{body1}");
+        assert_eq!(body1["paperAdded"], true, "{body1}");
+        assert_eq!(body1["saved"].as_array().unwrap().len(), 2, "{body1}");
+        assert_eq!(body1["saved"][0]["kind"], "fulltext");
+        assert_eq!(body1["saved"][0]["format"], "md");
+        assert_eq!(body1["saved"][0]["fileName"], "微信学习法.md");
+        assert_eq!(body1["saved"][1]["note"], "推文配图 · 微信公众号 · 图1 流程概览");
+        let paper_id = body1["paperId"].as_str().unwrap().to_string();
+
+        // Short 5-char CJK title ("微信学习法") matches via `/status` and reports `hasMainPdf: true` (`fulltext: "stored"`).
+        let mut s2 = TcpStream::connect(addr).unwrap();
+        write!(
+            s2,
+            "GET /status?title=%E5%BE%AE%E4%BF%A1%E5%AD%A6%E4%B9%A0%E6%B3%95 HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut resp2 = String::new();
+        s2.read_to_string(&mut resp2).unwrap();
+        let body2: Value = serde_json::from_str(resp2.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body2["matched"]["id"], paper_id, "{body2}");
+        assert_eq!(body2["matched"]["hasMainPdf"], true, "{body2}");
+        assert_eq!(body2["matched"]["fulltext"], "stored", "{body2}");
+
+        // Re-sending the same Markdown fulltext skips duplicating `fulltext`.
+        let mut s3 = TcpStream::connect(addr).unwrap();
+        write!(
+            s3,
+            "POST /ingest HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Wisp-Bridge: {BRIDGE_HEADER}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        )
+        .unwrap();
+        s3.write_all(&payload).unwrap();
+        let mut resp3 = String::new();
+        s3.read_to_string(&mut resp3).unwrap();
+        let body3: Value = serde_json::from_str(resp3.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(body3["ok"], true, "{body3}");
+        assert_eq!(body3["paperAdded"], false, "{body3}");
+        assert_eq!(body3["saved"].as_array().unwrap().len(), 0, "{body3}");
+        assert_eq!(body3["skipped"].as_array().unwrap().len(), 2, "{body3}");
+
+        // Verify Wisp Study natively indexed the Markdown code snippet into `search_fulltext`.
+        let search_out = Command::new(&real_wisp.path)
+            .args([
+                "search_fulltext",
+                "--library",
+                &lib_id,
+                "--paper-id",
+                &paper_id,
+                "--query",
+                "RunUMAP",
+            ])
+            .output()
+            .unwrap();
+        let search_json: Value = serde_json::from_slice(&search_out.stdout).unwrap();
+        assert!(!search_json["hits"].as_array().unwrap().is_empty(), "{search_json}");
+
+        mcp.shutdown_now();
+        unsafe {
+            std::env::remove_var("WISP_STUDY_HOME");
         }
         let _ = std::fs::remove_dir_all(&temp_home);
     }

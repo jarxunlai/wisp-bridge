@@ -2,8 +2,8 @@
 // @name         Wisp Study 内网全文与附件助手
 // @namespace    https://github.com/jarxunlai/wisp-bridge
 // @homepageURL  https://github.com/jarxunlai/wisp-bridge
-// @version      0.4.2
-// @description  在期刊页面复用浏览器已验证的内网会话，一键将正文 PDF、补充材料（Supplement / 副表）与同行评议（Peer Review）送入本地 Wisp Study 文献库
+// @version      0.4.3
+// @description  在期刊与微信公众号页面复用浏览器会话，一键将正文（PDF / 结构化 Markdown）、补充材料（Supplement / 副表）、推文配图与同行评议（Peer Review）送入本地 Wisp Study 文献库
 // @author       Wisp Study Local Bridge
 // @match        *://*/*
 // @updateURL    http://127.0.0.1:19421/wisp-study-bridge.user.js
@@ -57,6 +57,9 @@
 // @connect      sagepub.com
 // @connect      karger.com
 // @connect      europepmc.org
+// @connect      mp.weixin.qq.com
+// @connect      mmbiz.qpic.cn
+// @connect      qpic.cn
 // @connect      *
 // @run-at       document-idle
 // ==/UserScript==
@@ -107,8 +110,528 @@
       .replace(/[.,;)\]]+$/, '');
   }
 
+  function extractAllDoisFromText(str, maxCount) {
+    if (!str) return [];
+    const lim = maxCount || 8;
+    const out = [];
+    const seen = new Set();
+    const re = /\b(10\.\d{4,9}\/[-._;()/:A-Z0-9]+)/gi;
+    let m;
+    while ((m = re.exec(str)) !== null) {
+      const clean = m[1]
+        .replace(/(\/(full|abstract|pdf|epdf|pdfdirect|pdfft|supplementary|html|meta|summary))+$/i, '')
+        .replace(/\.(pdf|html|full)$/i, '')
+        .replace(/[.,;)\]]+$/, '');
+      const key = clean.toLowerCase();
+      if (clean && !seen.has(key)) {
+        seen.add(key);
+        out.push(clean);
+        if (out.length >= lim) break;
+      }
+    }
+    return out;
+  }
+
+  function isWechatArticlePage() {
+    if (window.top !== window.self) return false;
+    if (location.hostname !== 'mp.weixin.qq.com') return false;
+    if (/^\/cgi-bin\//i.test(location.pathname)) return false;
+    const hasArticleDom = !!document.querySelector('#js_content, #js_image_content, #activity-name, .rich_media_title');
+    if (document.querySelector('.weui-msg') && !hasArticleDom) return false;
+    if (/^\/(s|mp\/appmsg\/show)(\/|$|\?)/i.test(location.pathname + location.search)) return true;
+    return hasArticleDom;
+  }
+
+  function cleanWechatUrl(rawUrl) {
+    try {
+      const u = new URL(rawUrl || location.href, location.href);
+      if (u.hostname !== 'mp.weixin.qq.com') return u.href;
+      u.hash = '';
+      if (/^\/s\/[A-Za-z0-9_-]+/.test(u.pathname)) {
+        u.search = '';
+        return u.href;
+      }
+      const keep = new Set(['__biz', 'mid', 'idx', 'sn']);
+      for (const k of Array.from(u.searchParams.keys())) {
+        if (!keep.has(k)) u.searchParams.delete(k);
+      }
+      return u.href;
+    } catch {
+      return String(rawUrl || location.href).split('#')[0];
+    }
+  }
+
+  function decodeJsEscapes(raw) {
+    if (!raw) return '';
+    return String(raw)
+      .replace(/\\x([0-9a-fA-F]{2})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/\\u([0-9a-fA-F]{4})/g, (_, h) => String.fromCharCode(parseInt(h, 16)))
+      .replace(/&amp;/gi, '&')
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/&nbsp;/gi, ' ')
+      .trim();
+  }
+
+  function formatEpochLocal(sec) {
+    const d = new Date(sec * 1000);
+    if (Number.isNaN(d.getTime())) return { dateStr: '', year: null };
+    const pad = n => String(n).padStart(2, '0');
+    const y = d.getFullYear();
+    return {
+      dateStr: `${y}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`,
+      year: y
+    };
+  }
+
+  function extractWechatScriptInfo() {
+    let ctEpoch = 0;
+    let msgSourceUrl = '';
+    let scriptNickname = '';
+    const scripts = document.querySelectorAll('script:not([src])');
+    for (const sc of scripts) {
+      const txt = sc.textContent || '';
+      if (!ctEpoch) {
+        const mCt = txt.match(/\b(?:var\s+ct|create_time|ori_create_time)\s*[:=]\s*["']?(\d{10})\b/);
+        if (mCt) ctEpoch = parseInt(mCt[1], 10);
+      }
+      if (!msgSourceUrl) {
+        const mSrc = txt.match(/\bmsg_source_url\s*[:=]\s*["']([^"']+)["']/);
+        if (mSrc) {
+          const cand = decodeJsEscapes(mSrc[1]);
+          if (/^https?:\/\//i.test(cand)) msgSourceUrl = cand;
+        }
+      }
+      if (!scriptNickname) {
+        const mNick = txt.match(/\bnickname\s*[:=]\s*(?:htmlDecode\()?\s*["']([^"'<>]{1,60})["']/);
+        if (mNick) scriptNickname = decodeJsEscapes(mNick[1]);
+      }
+      if (ctEpoch && msgSourceUrl && scriptNickname) break;
+    }
+    return { ctEpoch, msgSourceUrl, scriptNickname };
+  }
+
+  function extractWechatPublishDate(ctEpoch) {
+    const pubEl = document.querySelector('#publish_time, em.rich_media_meta_text#publish_time, #post-date');
+    const raw = pubEl ? pubEl.textContent.replace(/\s+/g, ' ').trim() : '';
+    const mFull = raw.match(/\b(20\d{2})[年\-/.](\d{1,2})[月\-/.](\d{1,2})日?(?:\s+(\d{1,2}:\d{2}))?/);
+    if (mFull) {
+      const y = parseInt(mFull[1], 10);
+      const mo = String(mFull[2]).padStart(2, '0');
+      const da = String(mFull[3]).padStart(2, '0');
+      const hm = mFull[4] ? ` ${mFull[4]}` : '';
+      return { dateStr: `${y}-${mo}-${da}${hm}`, year: y };
+    }
+    if (ctEpoch > 1000000000) {
+      return formatEpochLocal(ctEpoch);
+    }
+    if (raw) {
+      const now = Date.now();
+      let offsetDays = null;
+      if (/^今天/.test(raw) || /^\d{1,2}:\d{2}$/.test(raw)) offsetDays = 0;
+      else if (/^昨天/.test(raw)) offsetDays = 1;
+      else if (/^前天/.test(raw)) offsetDays = 2;
+      else {
+        const mAgo = raw.match(/^(\d+)\s*天前/);
+        if (mAgo) offsetDays = parseInt(mAgo[1], 10);
+      }
+      if (offsetDays !== null) {
+        const d = new Date(now - offsetDays * 86400000);
+        const pad = n => String(n).padStart(2, '0');
+        return { dateStr: `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`, year: d.getFullYear() };
+      }
+    }
+    return { dateStr: '', year: null };
+  }
+
+  function inferWechatImgExt(imgUrl, imgEl) {
+    if (imgEl) {
+      const dt = (imgEl.getAttribute('data-type') || '').toLowerCase();
+      if (/^(png|gif|webp)$/.test(dt)) return dt;
+      if (/^jpe?g$/.test(dt)) return 'jpg';
+    }
+    try {
+      const u = new URL(imgUrl, location.href);
+      const fmt = (u.searchParams.get('wx_fmt') || '').toLowerCase();
+      if (/^(png|gif|webp)$/.test(fmt)) return fmt;
+      if (/^jpe?g$/.test(fmt)) return 'jpg';
+      const m = u.pathname.match(/mmbiz_(png|jpg|jpeg|gif|webp)\b/i) || u.pathname.match(/\.(png|jpe?g|gif|webp)$/i);
+      if (m) return m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
+    } catch {}
+    return 'jpg';
+  }
+
+  function isSubstantiveWechatImg(imgEl, resolvedUrl) {
+    if (!resolvedUrl || !/^https?:\/\//i.test(resolvedUrl)) return false;
+    if (/res\.wx\.qq\.com|\/mpres\/|wx_emoji|mp_emotion_icon/i.test(resolvedUrl)) return false;
+    if (imgEl) {
+      const cls = `${imgEl.className || ''} ${imgEl.id || ''}`;
+      if (/wx_emoji|emotion|avatar|qr_code_pc|profile/i.test(cls)) return false;
+      const dw = parseInt(imgEl.getAttribute('data-w') || imgEl.getAttribute('width') || '0', 10);
+      if (dw > 0 && dw < 64) return false;
+      const nw = imgEl.naturalWidth || 0;
+      const nh = imgEl.naturalHeight || 0;
+      if (nw > 0 && nw < 64 && nh > 0 && nh < 64) return false;
+    }
+    return true;
+  }
+
+  function extractWechatCodeBlock(preRoot) {
+    const preEl = preRoot.tagName === 'PRE' ? preRoot : (preRoot.querySelector('pre') || preRoot);
+    let lang = (preEl.getAttribute('data-lang') || '').trim().toLowerCase();
+    if (!lang) {
+      const codeChild = preEl.querySelector('code[class]');
+      const cls = `${preEl.className || ''} ${codeChild ? codeChild.className : ''}`;
+      const mLang = cls.match(/\b(?:language|lang)-([a-z0-9+#_-]+)/i);
+      if (mLang) lang = mLang[1].toLowerCase();
+    }
+    if (lang === ' plain' || lang === 'text' || lang === 'plaintext') lang = '';
+
+    const clone = preEl.cloneNode(true);
+    clone.querySelectorAll('.code-snippet__line-index, ul.code-snippet__line-index').forEach(n => n.remove());
+    const outerSpans = clone.querySelectorAll('.code-snippet_outer');
+    let rawCode = '';
+    if (outerSpans.length > 0) {
+      rawCode = Array.from(outerSpans).map(sp => {
+        sp.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+        return sp.textContent || '';
+      }).join('\n');
+    } else {
+      clone.querySelectorAll('br').forEach(br => br.replaceWith('\n'));
+      clone.querySelectorAll('p, div, li').forEach(blk => blk.append('\n'));
+      rawCode = clone.textContent || '';
+    }
+    const cleanCode = rawCode
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u200b\ufeff]/g, '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map(l => l.replace(/[ \t]+$/, ''))
+      .join('\n')
+      .replace(/^\n+|\n+$/g, '');
+    if (!cleanCode) return '';
+    const fence = cleanCode.includes('```') ? '````' : '```';
+    return `\n\n${fence}${lang}\n${cleanCode}\n${fence}\n\n`;
+  }
+
+  function extractWechatTable(tableEl) {
+    const rows = [];
+    tableEl.querySelectorAll('tr').forEach(tr => {
+      const cells = [];
+      tr.querySelectorAll('th, td').forEach(cell => {
+        const txt = (cell.textContent || '')
+          .replace(/\u00a0/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim()
+          .replace(/\|/g, '\\|');
+        cells.push(txt);
+      });
+      if (cells.some(Boolean)) rows.push(cells);
+    });
+    if (!rows.length) return '';
+    const colCount = Math.max(...rows.map(r => r.length));
+    if (colCount === 0) return '';
+    const padRow = r => {
+      const copy = r.slice();
+      while (copy.length < colCount) copy.push('');
+      return `| ${copy.join(' | ')} |`;
+    };
+    const out = [padRow(rows[0]), `| ${Array(colCount).fill('---').join(' | ')} |`];
+    for (let i = 1; i < rows.length; i++) out.push(padRow(rows[i]));
+    return `\n\n${out.join('\n')}\n\n`;
+  }
+
+  function parseWechatArticleDom() {
+    const figures = [];
+    const seenFigUrls = new Set();
+
+    const registerFigure = (rawUrl, imgEl, altHint) => {
+      let resolved = '';
+      try { resolved = new URL(rawUrl, location.href).href; } catch { return null; }
+      if (!isSubstantiveWechatImg(imgEl, resolved)) return null;
+      const dedupe = resolved.split('#')[0];
+      if (seenFigUrls.has(dedupe)) {
+        return figures.find(f => f.url.split('#')[0] === dedupe) || null;
+      }
+      seenFigUrls.add(dedupe);
+      const idx = figures.length + 1;
+      const ext = inferWechatImgExt(resolved, imgEl);
+      let caption = String(altHint || (imgEl && imgEl.getAttribute('alt')) || '').replace(/\s+/g, ' ').trim();
+      if (/^(图片|image|img|photo|null|undefined|\d+)$/i.test(caption)) caption = '';
+      if (!caption && imgEl) {
+        const nextEl = imgEl.closest('figure')
+          ? imgEl.closest('figure').querySelector('figcaption')
+          : (imgEl.parentElement && imgEl.parentElement.nextElementSibling);
+        if (nextEl) {
+          const cand = (nextEl.textContent || '').replace(/\s+/g, ' ').trim();
+          if (cand.length >= 2 && cand.length <= 70 && /^(图\s*\d|fig(ure)?\.?\s*\d|▲|△|注[:：])/i.test(cand)) {
+            caption = cand;
+          }
+        }
+      }
+      const figObj = {
+        index: idx,
+        url: resolved,
+        ext,
+        caption,
+        fileName: `fig-${String(idx).padStart(2, '0')}.${ext}`,
+        label: caption ? `配图 ${idx} · ${truncateLabel(caption, 36)}` : `配图 ${idx}.${ext}`
+      };
+      figures.push(figObj);
+      return figObj;
+    };
+
+    const isHiddenNode = el => {
+      const style = (el.getAttribute('style') || '').toLowerCase();
+      if (/display\s*:\s*none|visibility\s*:\s*hidden/.test(style)) return true;
+      if (el.getAttribute('aria-hidden') === 'true' && !el.hasAttribute('data-formula') && !el.querySelector('[data-formula]')) return true;
+      return false;
+    };
+
+    const BLOCK_TAGS = new Set(['P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'ASIDE', 'MAIN', 'FIGURE', 'FIGCAPTION', 'BLOCKQUOTE', 'UL', 'OL', 'LI', 'PRE', 'TABLE', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'HR']);
+
+    const hasBlockChild = el => {
+      for (const ch of el.children) {
+        if (BLOCK_TAGS.has(ch.tagName)) {
+          const st = (ch.getAttribute('style') || '').toLowerCase();
+          if (!/display\s*:\s*inline/.test(st)) return true;
+        }
+      }
+      return false;
+    };
+
+    const walk = (node, listDepth) => {
+      if (!node) return '';
+      if (node.nodeType === Node.TEXT_NODE) {
+        return (node.nodeValue || '').replace(/\u00a0/g, ' ').replace(/[\u200b\ufeff]/g, '');
+      }
+      if (node.nodeType !== Node.ELEMENT_NODE) return '';
+
+      const el = node;
+      const tag = el.tagName.toUpperCase();
+      if (['SCRIPT', 'STYLE', 'NOSCRIPT', 'MPPROFILE', 'MP-COMMON-PROFILE', 'MPVOICE', 'IFRAME'].includes(tag)) return '';
+      if (el.classList && (el.classList.contains('code-snippet__line-index') || el.classList.contains('js_darkmode__0'))) return '';
+      if (isHiddenNode(el)) return '';
+
+      const formula = el.getAttribute('data-formula') || el.getAttribute('formula');
+      if (formula && formula.trim()) {
+        const fClean = formula.trim();
+        const isBlockEq = tag === 'SECTION' || tag === 'DIV' || el.classList.contains('block-equation') || el.getAttribute('data-formula-type') === 'block';
+        return isBlockEq ? `\n\n$$${fClean}$$\n\n` : `$${fClean}$`;
+      }
+      if (tag === 'SVG') return '';
+      if (tag === 'BR') return '\n';
+      if (tag === 'HR') return '\n\n---\n\n';
+
+      if (el.classList && el.classList.contains('code-snippet__fix')) {
+        return extractWechatCodeBlock(el);
+      }
+      if (tag === 'PRE') {
+        return extractWechatCodeBlock(el);
+      }
+      if (tag === 'TABLE') {
+        return extractWechatTable(el);
+      }
+      if (tag === 'IMG') {
+        const rawSrc = el.getAttribute('data-src') || el.getAttribute('src') || '';
+        const fig = registerFigure(rawSrc, el, '');
+        if (!fig) return '';
+        const altText = fig.caption ? `图 ${fig.index}：${fig.caption}` : `图 ${fig.index}`;
+        return `\n\n![${altText}](${fig.url})\n\n`;
+      }
+
+      if (/^H[1-6]$/.test(tag)) {
+        const lvl = Math.min(6, Math.max(2, parseInt(tag[1], 10) === 1 ? 2 : parseInt(tag[1], 10)));
+        const inner = Array.from(el.childNodes).map(c => walk(c, listDepth)).join('').replace(/\s+/g, ' ').trim();
+        return inner ? `\n\n${'#'.repeat(lvl)} ${inner}\n\n` : '';
+      }
+
+      if (tag === 'UL' || tag === 'OL') {
+        const ordered = tag === 'OL';
+        let seq = 1;
+        const lines = [];
+        for (const ch of el.children) {
+          if (ch.tagName.toUpperCase() !== 'LI') continue;
+          const itemTxt = Array.from(ch.childNodes).map(c => walk(c, listDepth + 1)).join('').trim().replace(/\n{2,}/g, '\n  ');
+          if (itemTxt) {
+            const prefix = ordered ? `${seq++}. ` : '- ';
+            lines.push(`${'  '.repeat(listDepth)}${prefix}${itemTxt}`);
+          }
+        }
+        return lines.length ? `\n\n${lines.join('\n')}\n\n` : '';
+      }
+
+      if (tag === 'BLOCKQUOTE') {
+        const inner = Array.from(el.childNodes).map(c => walk(c, listDepth)).join('').trim();
+        if (!inner) return '';
+        const quoted = inner.split('\n').map(l => `> ${l.trim()}`).join('\n');
+        return `\n\n${quoted}\n\n`;
+      }
+
+      const inner = Array.from(el.childNodes).map(c => walk(c, listDepth)).join('');
+      if (!inner) return '';
+
+      if (tag === 'STRONG' || tag === 'B') {
+        const t = inner.trim();
+        return t && !t.includes('\n') ? ` **${t}** ` : inner;
+      }
+      if (tag === 'EM' || tag === 'I') {
+        const t = inner.trim();
+        return t && !t.includes('\n') ? ` *${t}* ` : inner;
+      }
+      if (tag === 'CODE') {
+        const t = inner.replace(/\s+/g, ' ').trim();
+        return t ? `\`${t}\`` : '';
+      }
+      if (tag === 'DEL' || tag === 'S') {
+        const t = inner.trim();
+        return t && !t.includes('\n') ? `~~${t}~~` : inner;
+      }
+      if (tag === 'A') {
+        const rawHref = el.getAttribute('href') || '';
+        const t = inner.replace(/\s+/g, ' ').trim();
+        if (!t) return '';
+        if (/^https?:\/\//i.test(rawHref) && !/^javascript:/i.test(rawHref)) {
+          return `[${t}](${rawHref})`;
+        }
+        return t;
+      }
+
+      const style = (el.getAttribute('style') || '').toLowerCase();
+      const isInlineStyled = /display\s*:\s*inline/.test(style);
+      if (BLOCK_TAGS.has(tag) && !isInlineStyled) {
+        if (hasBlockChild(el)) {
+          return inner;
+        }
+        const trimmed = inner.replace(/[ \t]+\n/g, '\n').replace(/\n[ \t]+/g, '\n').trim();
+        return trimmed ? `\n\n${trimmed}\n\n` : '';
+      }
+      return inner;
+    };
+
+    const contentRoot = document.querySelector('#js_content') || document.querySelector('.rich_media_content');
+    let bodyMd = '';
+    if (contentRoot) {
+      bodyMd = walk(contentRoot, 0);
+    } else {
+      // Fallback for WeChat swipe image-note posts ("小绿书").
+      const descEl = document.querySelector('#js_image_desc, .share_notice');
+      const descText = descEl ? (descEl.innerText || descEl.textContent || '').trim() : '';
+      document.querySelectorAll('#js_image_content img, .swiper_item_img img, .wx_img_swiper img').forEach(img => {
+        const src = img.getAttribute('data-src') || img.getAttribute('src') || '';
+        registerFigure(src, img, '');
+      });
+      const galleryMd = figures.map(f => `![图 ${f.index}](${f.url})`).join('\n\n');
+      bodyMd = [descText, galleryMd].filter(Boolean).join('\n\n');
+    }
+
+    // Collapse multiple horizontal spaces on non-code lines while preserving fenced code block indentation.
+    const rawLines = bodyMd.split('\n');
+    let inFence = false;
+    const normLines = rawLines.map(line => {
+      if (/^\s*`{3,}/.test(line)) {
+        inFence = !inFence;
+        return line;
+      }
+      if (inFence) return line;
+      return line
+        .replace(/[ \t]{2,}/g, ' ')
+        .replace(/(\*\*[^*\n]+\*\*)[ \t]+([，。；：！？、,.!?;:)\]])/g, '$1$2')
+        .replace(/([（(\[])[ \t]+(\*\*[^*\n]+\*\*)/g, '$1$2')
+        .replace(/[ \t]+$/g, '');
+    });
+    bodyMd = normLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+
+    return { bodyMd, figures };
+  }
+
+  function collectWechatMetadataAndContent() {
+    const canonicalUrl = cleanWechatUrl(metaContent(['og:url']) || location.href);
+    const { ctEpoch, msgSourceUrl, scriptNickname } = extractWechatScriptInfo();
+    const { dateStr: publishDate, year } = extractWechatPublishDate(ctEpoch);
+
+    let title = '';
+    const titleEl = document.querySelector('#activity-name, .rich_media_title, #js_image_content h1');
+    if (titleEl) title = titleEl.textContent.replace(/\s+/g, ' ').trim();
+    if (!title) title = metaContent(['og:title', 'twitter:title']);
+    if (!title && document.title && document.title.trim() !== '微信公众平台') {
+      title = document.title.trim();
+    }
+
+    const accEl = document.querySelector('#js_name, .wx_follow_nickname, #profileBt a, .profile_nickname, .account_nickname_inner');
+    const accountName = (accEl ? accEl.textContent.replace(/\s+/g, ' ').trim() : '') || scriptNickname;
+
+    const authEl = document.querySelector('#js_author_name, .rich_media_meta_text#js_author_name');
+    let authorName = (authEl ? authEl.textContent.replace(/\s+/g, ' ').trim() : '') || metaContent(['author']);
+    authorName = authorName.replace(/^原创\s*/, '').trim();
+
+    const viewSrcEl = document.querySelector('#js_view_source[href]');
+    let readMoreUrl = '';
+    if (viewSrcEl) {
+      const h = viewSrcEl.getAttribute('href') || '';
+      if (/^https?:\/\//i.test(h)) readMoreUrl = h;
+    }
+    if (!readMoreUrl && msgSourceUrl) readMoreUrl = msgSourceUrl;
+
+    const { bodyMd, figures } = parseWechatArticleDom();
+    const plainForScan = `${bodyMd}\n${readMoreUrl}`;
+    const citedDois = extractAllDoisFromText(plainForScan, 6);
+
+    let abstractText = decodeJsEscapes(metaContent(['description', 'og:description', 'twitter:description'])).replace(/\s+/g, ' ').trim();
+    if (!abstractText || abstractText.length < 40) {
+      const paras = bodyMd
+        .split(/\n{2,}/)
+        .map(p => p.replace(/^#+\s*/, '').replace(/!\[[^\]]*\]\([^)]+\)/g, '').replace(/\[([^\]]+)\]\([^)]+\)/g, '$1').replace(/[*`>_~]/g, '').trim())
+        .filter(p => p.length >= 18 && !/^(点击蓝字|关注我们|声明[:：]|版权声明)/.test(p));
+      if (paras.length) {
+        abstractText = paras.slice(0, 3).join(' ').slice(0, 280);
+      }
+    }
+
+    const journal = accountName ? `微信公众号 · ${accountName}` : '微信公众号';
+    const authors = (authorName && accountName && authorName !== accountName)
+      ? `${authorName}; ${accountName}`
+      : (authorName || accountName || '');
+
+    const headerLines = [`# ${title || '微信公众号文章'}`, ''];
+    headerLines.push(`- **来源**：${journal}`);
+    if (authorName) headerLines.push(`- **作者**：${authorName}`);
+    if (publishDate) headerLines.push(`- **发布时间**：${publishDate}`);
+    headerLines.push(`- **原文链接**：${canonicalUrl}`);
+    if (readMoreUrl) headerLines.push(`- **阅读原文**：${readMoreUrl}`);
+    if (citedDois.length) headerLines.push(`- **文中提及 DOI**：${citedDois.join(', ')}`);
+    headerLines.push('', '---', '', '');
+
+    const fullMarkdown = `${headerLines.join('\n')}${bodyMd || abstractText || '（未提取到正文内容）'}\n`;
+
+    return {
+      meta: {
+        title,
+        authors,
+        journal,
+        year,
+        doi: '',
+        pmid: '',
+        url: canonicalUrl,
+        abstractText,
+        publisherUrl: '',
+        isWechat: true,
+        accountName,
+        authorName,
+        publishDate,
+        readMoreUrl,
+        citedDois
+      },
+      fullMarkdown,
+      figures
+    };
+  }
+
   function isScholarlyPage() {
     if (window.top !== window.self) return false;
+    if (isWechatArticlePage()) return true;
     if (document.contentType === 'application/pdf') {
       return SCHOLARLY_HOSTS.some(h => location.hostname.endsWith(h)) || !!extractDoiFromText(location.href);
     }
@@ -231,7 +754,14 @@
     return '';
   }
 
+  let cachedWechatBundle = null;
+
   function collectMetadata() {
+    if (isWechatArticlePage()) {
+      cachedWechatBundle = collectWechatMetadataAndContent();
+      return cachedWechatBundle.meta;
+    }
+    cachedWechatBundle = null;
     let doi = extractDoiFromText(metaContent(['citation_doi', 'prism.doi', 'bepress_citation_doi', 'dc.identifier.doi', 'dc.identifier']))
       || extractDoiFromText(location.href);
     if (!doi) {
@@ -397,6 +927,7 @@
   }
 
   function guessFileName(url, label) {
+    const cleanLabel = (label || 'attachment').replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 60) || 'attachment';
     try {
       const u = new URL(url);
       for (const [k, v] of u.searchParams.entries()) {
@@ -407,11 +938,15 @@
         }
         if ((kl === 'filename' || kl === 'file') && v.includes('.')) return v;
       }
+      if (u.hostname.endsWith('qpic.cn')) {
+        const wxFmtRaw = (u.searchParams.get('wx_fmt') || '').toLowerCase();
+        const wxExt = wxFmtRaw === 'jpeg' ? 'jpg' : (/^(png|jpg|gif|webp)$/.test(wxFmtRaw) ? wxFmtRaw : 'jpg');
+        return /\.[a-z0-9]{2,5}$/i.test(cleanLabel) ? cleanLabel : `${cleanLabel}.${wxExt}`;
+      }
       const seg = decodeURIComponent(u.pathname.split('/').filter(Boolean).pop() || '');
       if (/\.[a-z0-9]{2,6}$/i.test(seg)) return seg;
     } catch {}
-    const clean = (label || 'attachment').replace(/[\\/:*?"<>|]+/g, '_').trim().slice(0, 60);
-    return clean || 'attachment';
+    return cleanLabel;
   }
 
   function dedupeUrlKey(rawUrl) {
@@ -454,6 +989,50 @@
   }
 
   function scanCandidates() {
+    if (isWechatArticlePage()) {
+      const bundle = cachedWechatBundle || collectWechatMetadataAndContent();
+      cachedWechatBundle = bundle;
+      const safeTitle = ((bundle.meta && bundle.meta.title) || '微信公众号文章')
+        .replace(/[\\/:*?"<>|]+/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80) || '微信公众号文章';
+      const mdBytes = new TextEncoder().encode(bundle.fullMarkdown);
+      const wechatItems = [
+        {
+          id: 'wechat-md',
+          url: bundle.meta.url || cleanWechatUrl(location.href),
+          fallbackUrls: [],
+          localBytes: mdBytes,
+          viaHint: 'wechat-dom-markdown',
+          contentTypeHint: 'text/markdown; charset=utf-8',
+          fileName: `${safeTitle}.md`,
+          label: `${safeTitle}.md`,
+          kind: 'fulltext',
+          roleHint: 'wechat_article',
+          note: '',
+          checked: true,
+          _domOrder: 0
+        }
+      ];
+      for (const fig of (bundle.figures || []).slice(0, 30)) {
+        wechatItems.push({
+          id: `wechat-fig-${fig.index}`,
+          url: fig.url,
+          fallbackUrls: [],
+          fileName: fig.fileName,
+          label: fig.label,
+          kind: 'supplement',
+          roleHint: 'wechat_figure',
+          note: '',
+          checked: false,
+          _isImage: true,
+          _domOrder: fig.index
+        });
+      }
+      return wechatItems;
+    }
+
     const items = [];
     const seen = new Set();
     const byUrlKey = new Map();
@@ -1498,6 +2077,9 @@
   }
 
   function roleBadge(item) {
+    if (item.roleHint === 'wechat_article') return { text: '微信推文', bg: '#dcfce7', fg: '#15803d' };
+    if (item.roleHint === 'wechat_figure') return { text: '推文配图', bg: '#f3e8ff', fg: '#6b21a8' };
+    if (item.kind === 'fulltext' && /\.md$/i.test(item.fileName || '')) return { text: '正文 MD', bg: '#e6f2ec', fg: '#1d6b46' };
     if (item.kind === 'fulltext') return { text: '正文 PDF', bg: '#e6f2ec', fg: '#1d6b46' };
     if (item.roleHint === 'peer_review') return { text: '同行评议', bg: '#fef3c7', fg: '#92400e' };
     if (item.roleHint === 'table') return { text: '补充表格', bg: '#e0ecff', fg: '#1e40af' };
@@ -1604,18 +2186,28 @@
     let hitCloudflareBlock = false;
 
     let prevBytesLen = 0;
+    if (isWechatArticlePage()) {
+      const freshBundle = collectWechatMetadataAndContent();
+      cachedWechatBundle = freshBundle;
+      state.meta = freshBundle.meta;
+      const mdItem = chosen.find(x => x.id === 'wechat-md');
+      if (mdItem) {
+        mdItem.localBytes = new TextEncoder().encode(freshBundle.fullMarkdown);
+      }
+    }
     for (let i = 0; i < chosen.length; i++) {
       const it = chosen[i];
       if (it.localBytes && it.localBytes.length) {
         const bytes = it.localBytes;
+        const itemOrigin = it.url || location.href;
         const trace = {
           ok: true,
           label: it.label,
-          requestedUrl: location.href,
-          finalUrl: location.href,
-          via: 'local-file',
+          requestedUrl: itemOrigin,
+          finalUrl: itemOrigin,
+          via: it.viaHint || 'local-file',
           httpStatus: 200,
-          contentType: 'application/octet-stream',
+          contentType: it.contentTypeHint || 'application/octet-stream',
           sizeBytes: bytes.length,
           headPreview: previewHead(bytes),
           retries: 0,
@@ -1623,11 +2215,11 @@
         };
         clientTraces.push(trace);
         filesPayload.push({
-          url: location.href,
+          url: itemOrigin,
           fileName: it.fileName || 'attachment',
           kind: it.kind,
           roleHint: it.roleHint,
-          linkText: it.note ? '' : it.fileName,
+          linkText: it.note ? '' : (it.label || it.fileName),
           note: it.note || '',
           dataBase64: bytesToBase64(bytes),
           trace
@@ -1729,7 +2321,7 @@
       const res = await bridgePostIngest({
         libraryId: state.selectedLibrary,
         paperId: state.matched ? state.matched.id : '',
-        lookupMetadata: true,
+        lookupMetadata: !(state.meta && state.meta.isWechat),
         paper: state.meta,
         files: filesPayload,
         clientTraces
@@ -1801,18 +2393,22 @@
     const files = Array.from(fileList || []).filter(f => f && f.size > 0);
     if (!files.length) return false;
     let assignedMain = !!(state.matched && state.matched.hasMainPdf)
-      || state.items.some(x => x.kind === 'fulltext' && x.localBytes && x.checked);
+      || state.items.some(x => x.kind === 'fulltext' && x.localBytes && x.checked && x.roleHint !== 'wechat_article');
 
     for (const f of files) {
       const buf = await f.arrayBuffer();
       const bytes = new Uint8Array(buf);
       const role = classifyLink(f.name, f.name, '');
       const looksSuppName = /(supp|mmc\d|moesm|table|appendix|peer|review)/i.test(f.name);
-      const asMain = !assignedMain && /\.pdf$/i.test(f.name) && role !== 'peer_review' && !looksSuppName;
+      const asMain = !assignedMain && /\.(pdf|md|markdown)$/i.test(f.name) && role !== 'peer_review' && !looksSuppName;
       if (asMain) {
         assignedMain = true;
         state.items.forEach(x => {
-          if (x.kind === 'fulltext' && !x.localBytes) x.checked = false;
+          if (x.roleHint === 'wechat_article' && /\.pdf$/i.test(f.name)) {
+            x.kind = 'supplement';
+          } else if (x.kind === 'fulltext' && !x.localBytes) {
+            x.checked = false;
+          }
         });
       }
       state.items.push({
@@ -1847,11 +2443,15 @@
     const siteLabel = formatSiteLabel(siteKey);
     const siteDisabled = Boolean(siteKey && prefs.disabledHosts.includes(siteKey));
 
+    const meta = state.meta || {};
     const checkedCount = state.items.filter(x => x.checked).length;
     const totalCount = state.items.length;
     let tipSummary = `识别到 ${totalCount} 个可抓文件`;
     if (state.online && state.matched) {
-      tipSummary = `${state.matched.hasMainPdf ? '已在库(已有PDF)' : '已在库(缺PDF)'} · ${tipSummary}`;
+      const heldTag = state.matched.hasMainPdf
+        ? (meta.isWechat ? '已在库(已有全文)' : '已在库(已有PDF)')
+        : (meta.isWechat ? '已在库(缺全文)' : '已在库(缺PDF)');
+      tipSummary = `${heldTag} · ${tipSummary}`;
     } else if (!state.online) {
       tipSummary = '未连接本地 wisp_bridge';
     }
@@ -1860,7 +2460,6 @@
     const dotColor = !state.online ? '#a8a29e' : (state.matched ? '#1d8348' : '#2563eb');
     const toneColor = state.statusTone === 'ok' ? '#1d6b46' : state.statusTone === 'err' ? '#b91c1c' : state.statusTone === 'warn' ? '#b45309' : '#78716c';
     const dockClass = !state.open && pos.dock ? `dock-${pos.dock}` : '';
-    const meta = state.meta || {};
 
     shadow.innerHTML = `
       <style>
@@ -2043,7 +2642,9 @@
               <div class="meta-box">
                 <div class="meta-title">${escapeHtml(meta.title || '（未识别标题）')}</div>
                 <div style="margin-top:2px;color:#78716c;">
-                  ${meta.doi ? `DOI: ${escapeHtml(meta.doi)}` : meta.pmid ? `PMID: ${escapeHtml(meta.pmid)}` : '无 DOI / PMID'}
+                  ${meta.isWechat
+                    ? `${escapeHtml(meta.accountName ? `公众号：${meta.accountName}` : '微信公众号')}${meta.publishDate ? ` · ${escapeHtml(meta.publishDate.slice(0, 10))}` : ''}`
+                    : (meta.doi ? `DOI: ${escapeHtml(meta.doi)}` : meta.pmid ? `PMID: ${escapeHtml(meta.pmid)}` : '无 DOI / PMID')}
                   · ${state.matched
                     ? (state.matched.inTrash
                         ? `<span style="color:#b91c1c;font-weight:500;">已在回收站中（请先恢复）</span>`
@@ -2057,6 +2658,20 @@
                     <a class="pub-link" href="${escapeAttr(meta.publisherUrl)}" target="_blank" rel="noopener noreferrer" title="在新标签页打开出版社原始正文页以直接拉取全文与补充材料">
                       ↗ 出版社正文页${meta.journal ? `（${escapeHtml(truncateLabel(meta.journal, 22))}）` : ''}
                     </a>
+                  </div>
+                ` : ''}
+                ${meta.isWechat && (meta.readMoreUrl || (meta.citedDois && meta.citedDois.length > 0)) ? `
+                  <div style="margin-top:4px;display:flex;flex-wrap:wrap;gap:8px;">
+                    ${meta.readMoreUrl ? `
+                      <a class="pub-link" href="${escapeAttr(meta.readMoreUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeAttr(meta.readMoreUrl)}">
+                        ↗ 阅读原文
+                      </a>
+                    ` : ''}
+                    ${meta.citedDois && meta.citedDois.length > 0 ? `
+                      <a class="pub-link" href="${escapeAttr(doiToResolverUrl(meta.citedDois[0]))}" target="_blank" rel="noopener noreferrer" title="在新标签页打开推文提及的原论文">
+                        ↗ 提及论文 (${escapeHtml(truncateLabel(meta.citedDois[0], 30))})
+                      </a>
+                    ` : ''}
                   </div>
                 ` : ''}
               </div>
