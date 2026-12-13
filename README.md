@@ -145,6 +145,11 @@ cargo build --release --locked
 
 # 后台静默模式或自定义端口
 ./target/release/wisp_bridge --quiet --port 19421
+
+# macOS 注册浏览器面板「启动本地服务」按需唤起协议（wisp-bridge://，不常驻后台）
+chmod +x ./install-launcher-macos.sh
+./install-launcher-macos.sh
+# 卸载：./install-launcher-macos.sh --uninstall
 ```
 
 ---
@@ -173,6 +178,7 @@ wisp-bridge/
 ├── wisp-study-bridge.user.js   # Tampermonkey 浏览器端脚本（Shadow DOM 可拖拽贴边浮窗）
 ├── start-background.vbs        # Windows 无窗口静默启动器
 ├── install-autostart.ps1       # Windows 开机自启安装 / 卸载脚本
+├── install-launcher-macos.sh   # macOS wisp-bridge:// 按需唤起协议安装脚本
 ├── docs/video/                 # 科普视频成片、字幕、分镜稿及可复现的动画 / 配音 / 渲染源码
 └── LICENSE                     # MIT 开源许可证
 ```

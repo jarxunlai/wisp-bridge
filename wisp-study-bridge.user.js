@@ -1931,6 +1931,7 @@
     listFolded: false,
     online: false,
     bridgeAlive: false,
+    startingBridge: false,
     busy: false,
     statusText: '',
     statusTone: 'muted',
@@ -2151,9 +2152,50 @@
       } else {
         state.bridgeAlive = false;
         state.statusTone = 'warn';
-        state.statusText = '本地 wisp_bridge 未启动（双击 start-background.vbs 启动后再点刷新）';
+        const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+        state.statusText = isMac
+          ? '本地 wisp_bridge 未启动（点下方「启动本地服务」按需拉起，无需手动刷新）'
+          : '本地 wisp_bridge 未启动（双击 start-background.vbs 启动后再点重新检测）';
       }
     }
+    render();
+  }
+
+  async function startLocalBridge() {
+    if (state.startingBridge) return;
+    state.startingBridge = true;
+    state.statusTone = 'muted';
+    state.statusText = '正在拉起本地 wisp_bridge 服务…';
+    render();
+    try {
+      const a = document.createElement('a');
+      a.href = 'wisp-bridge://start';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    } catch {}
+    for (let i = 0; i < 10; i++) {
+      await sleep(800);
+      try {
+        await bridgeGetStatus(state.meta, state.selectedLibrary);
+        state.startingBridge = false;
+        await refreshStatus(state.selectedLibrary);
+        return;
+      } catch (err) {
+        if (err && err._bridgeOnline) {
+          state.startingBridge = false;
+          await refreshStatus(state.selectedLibrary);
+          return;
+        }
+      }
+    }
+    state.startingBridge = false;
+    state.statusTone = 'warn';
+    const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+    state.statusText = isMac
+      ? '尚未检测到本地服务，请先在仓库目录运行一次 ./install-launcher-macos.sh 注册唤起协议，再点启动。'
+      : '尚未检测到本地服务，请确认已手动启动 wisp_bridge 后点击「重新检测」。';
     render();
   }
 
@@ -2177,13 +2219,49 @@
     state.busy = true;
     state.statusTone = 'muted';
     state.guideMode = '';
-    const filesPayload = [];
-    const clientTraces = [];
+    const MAX_BATCH_RAW_BYTES = 12 * 1024 * 1024;
+    let batchFiles = [];
+    let batchTraces = [];
+    let batchRawBytes = 0;
+    let batchCount = 0;
+    let activePaperId = state.matched ? state.matched.id : '';
+    let anyPaperAdded = false;
+    let lastLibraryName = '';
+    let lastInInbox = false;
+    const allSaved = [];
+    const allSkipped = [];
+    const allBackendFails = [];
     const localErrors = [];
     const interstitialHosts = new Set();
     let interstitialBlockedCount = 0;
     let interstitialHostSample = '';
     let hitCloudflareBlock = false;
+
+    const flushBatch = async (isFinal) => {
+      batchCount++;
+      state.statusText = (batchCount === 1 && isFinal)
+        ? '正在写入本地 Wisp Study 文献库…'
+        : `正在写入本地 Wisp Study 文献库（第 ${batchCount} 批，${batchFiles.length} 个文件）…`;
+      render();
+      const res = await bridgePostIngest({
+        libraryId: state.selectedLibrary,
+        paperId: activePaperId,
+        lookupMetadata: batchCount === 1 && !(state.meta && state.meta.isWechat),
+        paper: state.meta,
+        files: batchFiles,
+        clientTraces: batchTraces
+      });
+      if (res.paperId) activePaperId = res.paperId;
+      if (res.paperAdded) anyPaperAdded = true;
+      if (res.libraryName) lastLibraryName = res.libraryName;
+      lastInInbox = !!res.inInbox;
+      allSaved.push(...(res.saved || []));
+      allSkipped.push(...(res.skipped || []));
+      allBackendFails.push(...(res.failed || []).map(f => `${f.fileName || f.url}：${f.reason}`));
+      batchFiles = [];
+      batchTraces = [];
+      batchRawBytes = 0;
+    };
 
     let prevBytesLen = 0;
     if (isWechatArticlePage()) {
@@ -2195,143 +2273,151 @@
         mdItem.localBytes = new TextEncoder().encode(freshBundle.fullMarkdown);
       }
     }
-    for (let i = 0; i < chosen.length; i++) {
-      const it = chosen[i];
-      if (it.localBytes && it.localBytes.length) {
-        const bytes = it.localBytes;
-        const itemOrigin = it.url || location.href;
-        const trace = {
-          ok: true,
-          label: it.label,
-          requestedUrl: itemOrigin,
-          finalUrl: itemOrigin,
-          via: it.viaHint || 'local-file',
-          httpStatus: 200,
-          contentType: it.contentTypeHint || 'application/octet-stream',
-          sizeBytes: bytes.length,
-          headPreview: previewHead(bytes),
-          retries: 0,
-          elapsedMs: 0
-        };
-        clientTraces.push(trace);
-        filesPayload.push({
-          url: itemOrigin,
-          fileName: it.fileName || 'attachment',
-          kind: it.kind,
-          roleHint: it.roleHint,
-          linkText: it.note ? '' : (it.label || it.fileName),
-          note: it.note || '',
-          dataBase64: bytesToBase64(bytes),
-          trace
-        });
-        continue;
-      }
 
-      if (i > 0 && prevBytesLen > 0) await sleep(prevBytesLen > 5 * 1024 * 1024 ? 1500 : 900);
-      state.statusText = `正在拉取 (${i + 1}/${chosen.length})：${it.label}…`;
-      render();
-      try {
-        const { bytes, finalUrl, trace } = await fetchItemWithFallbacks(
-          it,
-          note => {
-            state.statusText = `(${i + 1}/${chosen.length}) ${it.label}：${note}`;
-            render();
-          },
-          interstitialHosts
-        );
-        prevBytesLen = bytes.length;
-        trace.label = it.label;
-        clientTraces.push(trace);
-        filesPayload.push({
-          url: finalUrl || it.url,
-          fileName: guessFileName(finalUrl || it.url, it.fileName || it.label),
-          kind: it.kind,
-          roleHint: it.roleHint,
-          linkText: it.label,
-          note: it.note || '',
-          dataBase64: bytesToBase64(bytes),
-          trace
-        });
-      } catch (err) {
-        prevBytesLen = 0;
-        const extra = (err && err._trace) || {};
-        if ((err && err._kind === 'challenge_html') || (extra.httpStatus === 403 && /just a moment|cloudflare|challenge/i.test(extra.headPreview || ''))) {
-          hitCloudflareBlock = true;
-        }
-        clientTraces.push({
-          ok: false,
-          label: it.label,
-          requestedUrl: extra.requestedUrl || it.url,
-          finalUrl: extra.finalUrl || '',
-          via: extra.via || 'unknown',
-          windowFetchError: extra.windowFetchError || undefined,
-          httpStatus: extra.httpStatus || 0,
-          contentType: extra.contentType || '',
-          sizeBytes: extra.sizeBytes || 0,
-          headPreview: extra.headPreview || '',
-          retries: extra.retries || 0,
-          elapsedMs: extra.elapsedMs || 0,
-          error: err.message || String(err)
-        });
-        if (err && err._kind === 'download_interstitial') {
-          interstitialBlockedCount++;
-          if (!interstitialHostSample) {
-            try { interstitialHostSample = err._host || new URL(it.url, location.href).hostname; } catch {}
-          }
-        } else {
-          localErrors.push(`${it.label}：${err.message || String(err)}`);
-        }
-      }
-    }
-
-    const cfTip = hitCloudflareBlock
-      ? '；若站点 Cloudflare 拦截后台拉取，可点页面 PDF 打开后复制地址栏链接点「+正文」，或直接将已下载文件拖入本面板 / 点「📂」'
-      : '';
-
-    const canUpsertPaper = !!(
-      state.matched
-      || (state.meta && (state.meta.doi || state.meta.pmid || (state.meta.title && state.meta.title.trim())))
-    );
-
-    if (filesPayload.length === 0 && chosen.length > 0 && !canUpsertPaper) {
-      const failReasons = [];
-      if (interstitialBlockedCount > 0) {
-        failReasons.push(`${interstitialBlockedCount} 个文件因 ${interstitialHostSample || '站点'} 返回「Preparing to download」下载准备页未能拉取`);
-      }
-      failReasons.push(...localErrors);
-      await bridgePostLog({
-        event: 'ingest_all_fetch_failed',
-        pageUrl: location.href,
-        paperTitle: state.meta ? state.meta.title : '',
-        doi: state.meta ? state.meta.doi : '',
-        summary: failReasons.join('；'),
-        clientTraces
-      });
-      state.busy = false;
-      state.statusTone = 'err';
-      state.guideMode = interstitialBlockedCount > 0 ? 'interstitial' : '';
-      state.statusText = `文献条目：未新建（未识别页面元数据） · 附件：保存 0 个，未保存 ${chosen.length} 个（${failReasons.join('；')}）${cfTip}`;
-      render();
-      return;
-    }
-
-    state.statusText = '正在写入本地 Wisp Study 文献库…';
-    render();
     try {
-      const res = await bridgePostIngest({
-        libraryId: state.selectedLibrary,
-        paperId: state.matched ? state.matched.id : '',
-        lookupMetadata: !(state.meta && state.meta.isWechat),
-        paper: state.meta,
-        files: filesPayload,
-        clientTraces
-      });
-      const savedN = (res.saved || []).length;
-      const skipN = (res.skipped || []).length;
-      const backendFails = (res.failed || []).map(f => `${f.fileName || f.url}：${f.reason}`);
-      const totalFailCount = interstitialBlockedCount + localErrors.length + backendFails.length;
-      const entryAction = res.paperAdded ? '已新建入库' : '已在库中';
-      const inboxNote = res.inInbox ? '（保留在「筛选」队列）' : '';
+      for (let i = 0; i < chosen.length; i++) {
+        const it = chosen[i];
+        if (it.localBytes && it.localBytes.length) {
+          const bytes = it.localBytes;
+          if (batchFiles.length > 0 && batchRawBytes + bytes.length > MAX_BATCH_RAW_BYTES) {
+            await flushBatch(false);
+          }
+          const itemOrigin = it.url || location.href;
+          const trace = {
+            ok: true,
+            label: it.label,
+            requestedUrl: itemOrigin,
+            finalUrl: itemOrigin,
+            via: it.viaHint || 'local-file',
+            httpStatus: 200,
+            contentType: it.contentTypeHint || 'application/octet-stream',
+            sizeBytes: bytes.length,
+            headPreview: previewHead(bytes),
+            retries: 0,
+            elapsedMs: 0
+          };
+          batchTraces.push(trace);
+          batchFiles.push({
+            url: itemOrigin,
+            fileName: it.fileName || 'attachment',
+            kind: it.kind,
+            roleHint: it.roleHint,
+            linkText: it.note ? '' : (it.label || it.fileName),
+            note: it.note || '',
+            dataBase64: bytesToBase64(bytes),
+            trace
+          });
+          batchRawBytes += bytes.length;
+          if (batchRawBytes >= MAX_BATCH_RAW_BYTES && i < chosen.length - 1) {
+            await flushBatch(false);
+          }
+          continue;
+        }
+
+        if (i > 0 && prevBytesLen > 0) await sleep(prevBytesLen > 5 * 1024 * 1024 ? 1500 : 900);
+        state.statusText = `正在拉取 (${i + 1}/${chosen.length})：${it.label}…`;
+        render();
+        try {
+          const { bytes, finalUrl, trace } = await fetchItemWithFallbacks(
+            it,
+            note => {
+              state.statusText = `(${i + 1}/${chosen.length}) ${it.label}：${note}`;
+              render();
+            },
+            interstitialHosts
+          );
+          prevBytesLen = bytes.length;
+          trace.label = it.label;
+          if (batchFiles.length > 0 && batchRawBytes + bytes.length > MAX_BATCH_RAW_BYTES) {
+            await flushBatch(false);
+          }
+          batchTraces.push(trace);
+          batchFiles.push({
+            url: finalUrl || it.url,
+            fileName: guessFileName(finalUrl || it.url, it.fileName || it.label),
+            kind: it.kind,
+            roleHint: it.roleHint,
+            linkText: it.label,
+            note: it.note || '',
+            dataBase64: bytesToBase64(bytes),
+            trace
+          });
+          batchRawBytes += bytes.length;
+          if (batchRawBytes >= MAX_BATCH_RAW_BYTES && i < chosen.length - 1) {
+            await flushBatch(false);
+          }
+        } catch (err) {
+          prevBytesLen = 0;
+          const extra = (err && err._trace) || {};
+          if ((err && err._kind === 'challenge_html') || (extra.httpStatus === 403 && /just a moment|cloudflare|challenge/i.test(extra.headPreview || ''))) {
+            hitCloudflareBlock = true;
+          }
+          batchTraces.push({
+            ok: false,
+            label: it.label,
+            requestedUrl: extra.requestedUrl || it.url,
+            finalUrl: extra.finalUrl || '',
+            via: extra.via || 'unknown',
+            windowFetchError: extra.windowFetchError || undefined,
+            httpStatus: extra.httpStatus || 0,
+            contentType: extra.contentType || '',
+            sizeBytes: extra.sizeBytes || 0,
+            headPreview: extra.headPreview || '',
+            retries: extra.retries || 0,
+            elapsedMs: extra.elapsedMs || 0,
+            error: err.message || String(err)
+          });
+          if (err && err._kind === 'download_interstitial') {
+            interstitialBlockedCount++;
+            if (!interstitialHostSample) {
+              try { interstitialHostSample = err._host || new URL(it.url, location.href).hostname; } catch {}
+            }
+          } else {
+            localErrors.push(`${it.label}：${err.message || String(err)}`);
+          }
+        }
+      }
+
+      const cfTip = hitCloudflareBlock
+        ? '；若站点 Cloudflare 拦截后台拉取，可点页面 PDF 打开后复制地址栏链接点「+正文」，或直接将已下载文件拖入本面板 / 点「📂」'
+        : '';
+
+      const canUpsertPaper = !!(
+        state.matched
+        || (state.meta && (state.meta.doi || state.meta.pmid || (state.meta.title && state.meta.title.trim())))
+      );
+
+      if (batchCount === 0 && batchFiles.length === 0 && chosen.length > 0 && !canUpsertPaper) {
+        const failReasons = [];
+        if (interstitialBlockedCount > 0) {
+          failReasons.push(`${interstitialBlockedCount} 个文件因 ${interstitialHostSample || '站点'} 返回「Preparing to download」下载准备页未能拉取`);
+        }
+        failReasons.push(...localErrors);
+        await bridgePostLog({
+          event: 'ingest_all_fetch_failed',
+          pageUrl: location.href,
+          paperTitle: state.meta ? state.meta.title : '',
+          doi: state.meta ? state.meta.doi : '',
+          summary: failReasons.join('；'),
+          clientTraces: batchTraces
+        });
+        state.busy = false;
+        state.statusTone = 'err';
+        state.guideMode = interstitialBlockedCount > 0 ? 'interstitial' : '';
+        state.statusText = `文献条目：未新建（未识别页面元数据） · 附件：保存 0 个，未保存 ${chosen.length} 个（${failReasons.join('；')}）${cfTip}`;
+        render();
+        return;
+      }
+
+      if (batchCount === 0 || batchFiles.length > 0 || batchTraces.length > 0) {
+        await flushBatch(true);
+      }
+
+      const savedN = allSaved.length;
+      const skipN = allSkipped.length;
+      const totalFailCount = interstitialBlockedCount + localErrors.length + allBackendFails.length;
+      const entryAction = anyPaperAdded ? '已新建入库' : '已在库中';
+      const inboxNote = lastInInbox ? '（保留在「筛选」队列）' : '';
 
       state.busy = false;
       await refreshStatus(state.selectedLibrary);
@@ -2339,26 +2425,28 @@
       if (chosen.length === 0) {
         state.statusTone = 'ok';
         state.guideMode = '';
-        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：本页未勾选文件。`;
+        state.statusText = `文献条目：${entryAction}「${lastLibraryName}」${inboxNote} · 附件：本页未勾选文件。`;
       } else if (totalFailCount === 0) {
         state.statusTone = 'ok';
         state.guideMode = '';
-        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：新增 ${savedN} 个${skipN ? `，已存在跳过 ${skipN} 个` : ''}。切回 Wisp Study 窗口即自动刷新显示。`;
+        state.statusText = `文献条目：${entryAction}「${lastLibraryName}」${inboxNote} · 附件：新增 ${savedN} 个${skipN ? `，已存在跳过 ${skipN} 个` : ''}${batchCount > 1 ? `（分 ${batchCount} 批写入）` : ''}。切回 Wisp Study 窗口即自动刷新显示。`;
       } else {
         const failParts = [];
         if (interstitialBlockedCount > 0) {
           failParts.push(`${interstitialBlockedCount} 个文件因 ${interstitialHostSample || '站点'} 返回「Preparing to download」下载准备页未能直接拉取`);
         }
-        failParts.push(...localErrors, ...backendFails);
+        failParts.push(...localErrors, ...allBackendFails);
         state.statusTone = 'warn';
         state.guideMode = interstitialBlockedCount > 0 ? 'interstitial' : '';
-        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：保存 ${savedN} 个${skipN ? `，跳过 ${skipN} 个` : ''}，未保存 ${totalFailCount} 个（${failParts.join('；')}）${cfTip}`;
+        state.statusText = `文献条目：${entryAction}「${lastLibraryName}」${inboxNote} · 附件：保存 ${savedN} 个${skipN ? `，跳过 ${skipN} 个` : ''}，未保存 ${totalFailCount} 个（${failParts.join('；')}）${cfTip}`;
       }
     } catch (err) {
       state.busy = false;
       state.statusTone = 'err';
       state.guideMode = '';
-      state.statusText = err.message;
+      state.statusText = allSaved.length > 0
+        ? `已写入 ${allSaved.length} 个文件，但后续批次出错：${err.message}`
+        : err.message;
     }
     render();
   }
@@ -2508,6 +2596,9 @@
         .btn { padding: 4px 8px; border-radius: 6px; border: 1px solid #d6d3cd; background: #fff; color: #1c1917; font-size: 11.5px; cursor: pointer; font-weight: 500; flex: none; }
         .btn:hover { background: #f1efe9; }
         .btn-primary { background: #1d6b46; border-color: #1d6b46; color: #fff; width: 100%; padding: 7px 12px; font-size: 12.5px; }
+        .offline-bar { display: flex; gap: 6px; }
+        .btn-start { flex: 1; border-color: #1d6b46; color: #1d6b46; font-weight: 600; }
+        .btn-start:hover { background: #eef6f1; }
         .btn-primary:hover { background: #165437; }
         .btn-primary:disabled { opacity: 0.55; cursor: default; }
         .status { font-size: 11.5px; line-height: 1.45; color: ${toneColor}; word-break: break-word; }
@@ -2716,6 +2807,14 @@
                   ` : ''}
                 </div>
               ` : ''}
+              ${!state.bridgeAlive ? `
+                <div class="offline-bar">
+                  <button type="button" class="btn btn-start" id="wisp-start-bridge" ${state.startingBridge ? 'disabled' : ''}>
+                    ${state.startingBridge ? '正在启动服务…' : '▶ 启动本地服务'}
+                  </button>
+                  <button type="button" class="btn" id="wisp-retry-bridge" ${state.startingBridge ? 'disabled' : ''}>重新检测</button>
+                </div>
+              ` : ''}
               <button class="btn btn-primary" id="wisp-send" ${state.busy || !state.online ? 'disabled' : ''}>
                 ${state.busy ? '正在拉取并写入…' : `一键送入 Wisp Study (${checkedCount})`}
               </button>
@@ -2915,6 +3014,10 @@
         }
       };
     }
+    const startBridgeBtn = shadow.getElementById('wisp-start-bridge');
+    if (startBridgeBtn) startBridgeBtn.onclick = startLocalBridge;
+    const retryBridgeBtn = shadow.getElementById('wisp-retry-bridge');
+    if (retryBridgeBtn) retryBridgeBtn.onclick = () => refreshStatus(state.selectedLibrary);
     const sendBtn = shadow.getElementById('wisp-send');
     if (sendBtn) sendBtn.onclick = runIngest;
   }
