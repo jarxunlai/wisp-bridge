@@ -12,6 +12,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use url::Url;
 
+mod diagnostics;
+use diagnostics::{log_client_event, log_ingest_run, render_logs_html};
+mod identity;
+use identity::{asset_title, attachment_url, check_match, parent_doi};
+
 const DEFAULT_PORT: u16 = 19421;
 const BRIDGE_HEADER: &str = "wisp-local-v1";
 const SUPPORTED_CONTRACT: u32 = 1;
@@ -30,6 +35,7 @@ struct IngestRequest {
     paper: IncomingPaper,
     files: Vec<IncomingFile>,
     client_traces: Vec<Value>,
+    diagnostics: Value,
 }
 
 #[derive(Default, Deserialize)]
@@ -325,19 +331,29 @@ enum RpcError {
     Tool(anyhow::Error),
 }
 
+fn wisp_command(path: &Path) -> Command {
+    let mut cmd = Command::new(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    #[cfg(test)]
+    if let Some(home) = std::env::var_os("WISP_STUDY_HOME") {
+        let data = PathBuf::from(home).join("data");
+        if data.is_dir() {
+            cmd.arg("--data-dir").arg(data);
+        }
+    }
+    cmd
+}
+
 fn spawn_mcp_session(resolved: &ResolvedWisp) -> Result<ActiveMcp> {
-    let mut cmd = Command::new(&resolved.path);
+    let mut cmd = wisp_command(&resolved.path);
     cmd.arg("mcp")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
 
     let mut child = cmd.spawn().with_context(|| format!("无法启动 wisp mcp 子进程：{}", resolved.path.display()))?;
     let stdin = child.stdin.take().ok_or_else(|| anyhow!("无法获取 wisp mcp 标准输入"))?;
@@ -650,8 +666,7 @@ fn resolve_wisp_binary(cli_override: Option<&Path>) -> Result<ResolvedWisp> {
         bail!("Wisp Study (v{ver}) 的 cli.json 中 wisp 路径为空，请确认安装包内包含 wisp 可执行文件，或设置环境变量 WISP_BIN。");
     }
 
-    let has_legacy_settings = ordered_dirs.iter().any(|d| d.join("settings.json").is_file());
-    if has_legacy_settings {
+    if ordered_dirs.iter().any(|d| d.is_dir()) {
         bail!(
             "已检测到 Wisp Study 配置目录，但尚未生成 cli.json。请将 Wisp Study 升级至支持扩展约定 v1 的正式版（v0.26.0+）并启动一次客户端，或通过环境变量 WISP_BIN 指定 wisp 路径。"
         );
@@ -712,24 +727,15 @@ fn handle_connection(mut stream: TcpStream, req_lock: &Mutex<()>, mcp: &Arc<McpP
 
     // Serve the userscript itself over loopback for 1-click Tampermonkey installation & updates.
     if req.method == "GET" && path == "/wisp-study-bridge.user.js" {
-        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from));
-        let repo_from_target = exe_dir.as_deref().and_then(|d| d.parent()).and_then(|d| d.parent()).map(|d| d.join("wisp-study-bridge.user.js"));
-        let candidates = [
-            exe_dir.map(|d| d.join("wisp-study-bridge.user.js")),
-            repo_from_target,
-            Some(PathBuf::from("wisp-study-bridge.user.js")),
-        ];
-        let js = candidates
-            .into_iter()
-            .flatten()
-            .find_map(|p| std::fs::read(&p).ok())
-            .unwrap_or_else(|| include_bytes!("../wisp-study-bridge.user.js").to_vec());
+        // Keep the front end and receiver on the same build, including upgrades
+        // where an older script may still be present beside the executable.
+        let js = include_bytes!("../wisp-study-bridge.user.js");
         write!(
             stream,
             "HTTP/1.1 200 OK\r\nContent-Type: text/javascript; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             js.len()
         )?;
-        stream.write_all(&js)?;
+        stream.write_all(js)?;
         stream.flush()?;
         return Ok(());
     }
@@ -739,7 +745,7 @@ fn handle_connection(mut stream: TcpStream, req_lock: &Mutex<()>, mcp: &Arc<McpP
         let html = render_logs_html();
         write!(
             stream,
-            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             html.len()
         )?;
         stream.write_all(html.as_bytes())?;
@@ -778,7 +784,18 @@ fn handle_connection(mut stream: TcpStream, req_lock: &Mutex<()>, mcp: &Arc<McpP
         },
         ("POST", "/ingest") => match serde_json::from_slice::<IngestRequest>(&req.body)
             .context("请求 JSON 解析失败")
-            .and_then(|r| handle_ingest(mcp, r))
+            .inspect_err(|err| log_client_event(&json!({"event":"ingest_error", "error":format!("{err:#}")})))
+            .and_then(|r| {
+                handle_ingest(mcp, &r).inspect_err(|err| {
+                    log_client_event(&json!({
+                        "event":"ingest_error", "stage":"ingest", "error":format!("{err:#}"),
+                        "pageUrl":r.paper.url, "doi":r.paper.doi, "pmid":r.paper.pmid, "paperTitle":r.paper.title,
+                        "paperId":r.paper_id, "libraryId":r.library_id, "clientTraces":r.client_traces,
+                        "runId":r.diagnostics["runId"], "scriptVersion":r.diagnostics["scriptVersion"],
+                        "batch":r.diagnostics["batch"], "elapsedMs":r.diagnostics["elapsedMs"]
+                    }));
+                })
+            })
         {
             Ok(val) => {
                 if !quiet {
@@ -794,12 +811,7 @@ fn handle_connection(mut stream: TcpStream, req_lock: &Mutex<()>, mcp: &Arc<McpP
                 (200, val)
             }
             Err(err) => {
-                let ts = now_iso();
-                append_log_record(
-                    &json!({"ts": ts, "event": "ingest_error", "error": format!("{err:#}")}),
-                    &format!("[{ts}] [INGEST_ERROR] {err:#}\n"),
-                );
-                (400, json!({"ok": false, "error": format!("{err:#}")}))
+                (400, json!({"ok": false, "logged": true, "error": format!("{err:#}")}))
             }
         },
         _ => (404, json!({"ok": false, "error": format!("未知接口：{} {}", req.method, path)})),
@@ -931,7 +943,7 @@ fn clean_doi_param(raw: &str) -> String {
             break;
         }
     }
-    let s = s.trim_end_matches(['.', ',', ';', ')', ']']);
+    let s = parent_doi(s).trim_end_matches(['.', ',', ';', ')', ']']);
     let valid = s.starts_with("10.")
         && s.split_once('/').is_some_and(|(registrant, suffix)| {
             registrant.len() >= 4
@@ -976,7 +988,7 @@ fn clean_title_for_find(raw: &str, has_id: bool) -> String {
             | "环境异常"
             | "验证"
     );
-    if generic {
+    if generic || asset_title(&t) {
         return String::new();
     }
     let has_cjk = t.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c));
@@ -1014,33 +1026,45 @@ fn handle_status(mcp: &McpPool, params: &HashMap<String, String>) -> Result<Valu
     let open_lib = libs_res["openLibrary"].as_str().unwrap_or("");
     let requested_lib = params.get("library").map(String::as_str).unwrap_or("");
     let chosen = pick_library(libs, requested_lib, open_lib);
+    if chosen.is_none() && !requested_lib.trim().is_empty() {
+        bail!("所选文献库已不可用，请重新选择。");
+    }
     let chosen_id = chosen.and_then(|l| l["id"].as_str()).unwrap_or("");
 
     let doi = params.get("doi").map(String::as_str).unwrap_or("");
     let pmid = params.get("pmid").map(String::as_str).unwrap_or("");
     let title = params.get("title").map(String::as_str).unwrap_or("");
 
+    // Old logs may refer to an asset title or a malformed DOI. Read it back
+    // only for the exact same library + paper ID. Never use this for ingestion.
+    let verify_id = params.get("verifyId").map(String::as_str).unwrap_or("").trim();
+    let find_args = if !verify_id.is_empty() && !requested_lib.is_empty() && asset_title(title) {
+        Some(json!({"library":chosen_id, "title":title}))
+    } else {
+        build_find_args(chosen_id, doi, pmid, title)
+    };
     let mut matched = Value::Null;
-    if !chosen_id.is_empty()
-        && let Some(find_args) = build_find_args(chosen_id, doi, pmid, title)
-        && let Ok((found, _)) = mcp.call_tool("find_paper", find_args)
-        && !found["paper"].is_null()
-    {
-        let paper = &found["paper"];
-        let empty_files = Vec::new();
-        let files = found["files"].as_array().unwrap_or(&empty_files);
-        let has_main = files.iter().any(|f| f["kind"].as_str() == Some("fulltext"));
-        matched = json!({
-            "id": paper["id"],
-            "title": paper["title"],
-            "fulltext": paper["fulltext"],
-            "screening": paper["screening"],
-            "inInbox": paper["inInbox"].as_bool().unwrap_or(false),
-            "inTrash": paper["inTrash"].as_bool().unwrap_or(false),
-            "matchedBy": found["matchedBy"],
-            "hasMainPdf": has_main,
-            "files": files,
-        });
+    if !chosen_id.is_empty() && let Some(find_args) = find_args {
+        let (found, _) = mcp.call_tool("find_paper", find_args.clone())?;
+        check_match(&found, &find_args, verify_id)?;
+        if !found["paper"].is_null() {
+            let paper = &found["paper"];
+            let files = found["files"].as_array().map(Vec::as_slice).unwrap_or_default();
+            let has_main = files.iter().any(|f| f["kind"].as_str() == Some("fulltext"));
+            matched = json!({
+                "id": paper["id"],
+                "title": paper["title"],
+                "fulltext": paper["fulltext"],
+                "screening": paper["screening"],
+                "inInbox": paper["inInbox"].as_bool().unwrap_or(false),
+                "inTrash": paper["inTrash"].as_bool().unwrap_or(false),
+                "matchedBy": found["matchedBy"],
+                "hasMainPdf": has_main,
+                "files": files,
+                "doi": paper["doi"],
+                "pmid": paper["pmid"],
+            });
+        }
     }
 
     Ok(json!({
@@ -1065,8 +1089,11 @@ fn handle_status(mcp: &McpPool, params: &HashMap<String, String>) -> Result<Valu
     }))
 }
 
-fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
-    let (libs_res, _) = mcp.call_tool("list_libraries", json!({}))?;
+fn handle_ingest(mcp: &McpPool, req: &IngestRequest) -> Result<Value> {
+    if !req.paper_id.is_empty() && req.library_id.is_empty() {
+        bail!("补充文件时必须明确目标文献库。");
+    }
+    let (libs_res, server) = mcp.call_tool("list_libraries", json!({}))?;
     let empty_libs = Vec::new();
     let libs = libs_res["libraries"].as_array().unwrap_or(&empty_libs);
     if libs.is_empty() {
@@ -1078,7 +1105,7 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
     let lib_id = chosen["id"].as_str().unwrap_or("").to_string();
     let lib_name = chosen["name"].as_str().unwrap_or("").to_string();
 
-    let (paper, paper_added, existing_files) = resolve_or_create_paper(mcp, &lib_id, &req)?;
+    let (paper, paper_added, existing_files) = resolve_or_create_paper(mcp, &lib_id, req)?;
     let paper_id = paper["id"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -1121,7 +1148,7 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
             }
         };
 
-        let want_main = item.kind == "fulltext";
+        let want_main = item.kind == "fulltext" && !attachment_url(&item.url) && !attachment_url(&req.paper.url);
         let req_ext = split_ext(&item.file_name).1;
         let is_text_main_req = want_main && matches!(req_ext.as_str(), "md" | "markdown" | "txt");
         let (clean_name, format) = match inspect_bytes(&item.url, &item.file_name, &bytes, want_main && !is_text_main_req) {
@@ -1255,8 +1282,9 @@ fn handle_ingest(mcp: &McpPool, req: IngestRequest) -> Result<Value> {
         "skipped": skipped,
         "failed": failed,
         "logFile": logs_dir().join("bridge.log"),
+        "wispVersion": server.app_version,
     });
-    log_ingest_run(&req, &result);
+    log_ingest_run(req, &result);
     Ok(result)
 }
 
@@ -1270,7 +1298,7 @@ fn staged_to_json(s: &StagedFile) -> Value {
         obj["note"] = json!(s.note);
     }
     if !s.origin_url.is_empty() {
-        obj["url"] = json!(s.origin_url);
+        obj["url"] = json!(diagnostics::source_url(&s.origin_url));
     }
     if !s.source.is_empty() {
         obj["source"] = json!(s.source);
@@ -1305,7 +1333,8 @@ fn collect_add_files_rows(add_res: &Value, saved: &mut Vec<Value>, skipped: &mut
 
 fn resolve_or_create_paper(mcp: &McpPool, lib_id: &str, req: &IngestRequest) -> Result<(Value, bool, Vec<Value>)> {
     if let Some(find_args) = build_find_args(lib_id, &req.paper.doi, &req.paper.pmid, &req.paper.title) {
-        let (found, _) = mcp.call_tool("find_paper", find_args)?;
+        let (found, _) = mcp.call_tool("find_paper", find_args.clone())?;
+        check_match(&found, &find_args, req.paper_id.trim())?;
         if !found["paper"].is_null() {
             let paper = found["paper"].clone();
             if paper["inTrash"].as_bool() == Some(true) {
@@ -1317,18 +1346,13 @@ fn resolve_or_create_paper(mcp: &McpPool, lib_id: &str, req: &IngestRequest) -> 
             let files = found["files"].as_array().cloned().unwrap_or_default();
             return Ok((paper, false, files));
         }
-    } else if !req.paper_id.trim().is_empty() {
-        // Bare PDF tab without extractable metadata where `/status` or caller supplied an explicit `paperId`.
-        return Ok((
-            json!({"id": req.paper_id.trim(), "title": strip_markup(&req.paper.title), "inInbox": false}),
-            false,
-            Vec::new(),
-        ));
+    } else {
+        bail!("无法确认论文，请从原文页导入，或输入 DOI、PMID 或完整论文标题。");
     }
 
     let doi = clean_doi_param(&req.paper.doi);
     let pmid = clean_pmid_param(&req.paper.pmid);
-    let title = strip_markup(&req.paper.title);
+    let title = clean_title_for_find(&req.paper.title, !doi.is_empty() || !pmid.is_empty());
     if doi.is_empty() && pmid.is_empty() && title.is_empty() {
         bail!("库中尚无此文献，且页面未能识别出文献标题或可查询的 DOI / PMID。");
     }
@@ -1361,10 +1385,12 @@ fn resolve_or_create_paper(mcp: &McpPool, lib_id: &str, req: &IngestRequest) -> 
         add_args["abstract"] = json!(abstract_clean);
     }
     if !req.paper.url.trim().is_empty() {
-        add_args["url"] = json!(req.paper.url.trim());
+        add_args["url"] = json!(diagnostics::source_url(req.paper.url.trim()));
     }
 
+    let expected = json!({ "doi": add_args["doi"], "pmid": add_args["pmid"] });
     let (added_res, _) = mcp.call_tool("add_paper", add_args)?;
+    check_match(&added_res, &expected, "")?;
     let outcome = added_res["outcome"].as_str().unwrap_or("");
     let paper = added_res["paper"].clone();
     match outcome {
@@ -1374,15 +1400,15 @@ fn resolve_or_create_paper(mcp: &McpPool, lib_id: &str, req: &IngestRequest) -> 
         ),
         "held" => {
             // `add_paper` may have matched an existing record after online DOI/PMID lookup; fetch its file list.
-            let files = build_find_args(
+            let args = build_find_args(
                 lib_id,
                 paper["doi"].as_str().unwrap_or(""),
                 paper["pmid"].as_str().unwrap_or(""),
                 paper["title"].as_str().unwrap_or(""),
-            )
-            .and_then(|args| mcp.call_tool("find_paper", args).ok())
-            .and_then(|(f, _)| f["files"].as_array().cloned())
-            .unwrap_or_default();
+            ).ok_or_else(|| anyhow!("缺少可复核的论文标识，已停止追加文件。"))?;
+            let (verified, _) = mcp.call_tool("find_paper", args.clone())?;
+            check_match(&verified, &args, paper["id"].as_str().unwrap_or(""))?;
+            let files = verified["files"].as_array().cloned().unwrap_or_default();
             Ok((paper, false, files))
         }
         _ => Ok((paper, true, Vec::new())),
@@ -2043,7 +2069,7 @@ fn infer_note(item: &IncomingFile, save_name: &str, format: &str, source: &str, 
         && !label_stem.is_empty()
         && stem.to_ascii_lowercase().starts_with(&label_stem.to_ascii_lowercase());
     if !label.is_empty()
-        && label.chars().count() <= 60
+        && label.chars().count() <= 140
         && !generic_label
         && !redundant_filename
         && !label.eq_ignore_ascii_case(save_name)
@@ -2195,312 +2221,6 @@ fn append_log_record(json_entry: &Value, text_block: &str) {
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&text_path) {
         let _ = f.write_all(text_block.as_bytes());
     }
-}
-
-fn log_client_event(entry: &Value) {
-    let ts = now_iso();
-    let event = entry["event"].as_str().unwrap_or("client_log");
-    let page_url = entry["pageUrl"].as_str().unwrap_or("");
-    let title = entry["paperTitle"].as_str().unwrap_or("");
-    let mut record = entry.clone();
-    if record.is_object() {
-        record["ts"] = json!(ts);
-    }
-
-    let mut text = format!("============================================================\n[{ts}] [{event}] {title}\n页面: {page_url}\n");
-    if let Some(note) = entry["summary"].as_str()
-        && !note.is_empty()
-    {
-        text.push_str(&format!("摘要: {note}\n"));
-    }
-    if let Some(traces) = entry["clientTraces"].as_array() {
-        for t in traces {
-            text.push_str(&format_client_trace_line(t));
-        }
-    }
-    if let Some(cands) = entry["candidates"].as_array() {
-        text.push_str(&format!("候选链接 ({} 个):\n", cands.len()));
-        for c in cands {
-            text.push_str(&format!(
-                "  - [{}] {} -> {}\n",
-                c["roleHint"].as_str().unwrap_or(""),
-                c["label"].as_str().unwrap_or(""),
-                c["url"].as_str().unwrap_or("")
-            ));
-        }
-    }
-    append_log_record(&record, &text);
-}
-
-fn format_client_trace_line(t: &Value) -> String {
-    let label = t["label"].as_str().unwrap_or("");
-    let url = t["requestedUrl"].as_str().unwrap_or("");
-    let final_url = t["finalUrl"].as_str().unwrap_or("");
-    let ok = t["ok"].as_bool().unwrap_or(false);
-    let status = t["httpStatus"].as_i64().unwrap_or(0);
-    let via = t["via"].as_str().unwrap_or("");
-    let ct = t["contentType"].as_str().unwrap_or("");
-    let size = t["sizeBytes"].as_u64().unwrap_or(0);
-    let ms = t["elapsedMs"].as_u64().unwrap_or(0);
-    let retries = t["retries"].as_u64().unwrap_or(0);
-    let err = t["error"].as_str().unwrap_or("");
-    let head = t["headPreview"].as_str().unwrap_or("");
-    let mut s = format!(
-        "  [浏览器拉取] {} | {} | HTTP {} | via={} | type={} | {} bytes | {}ms | retries={}\n    请求: {}\n",
-        if ok { "OK" } else { "FAIL" },
-        label,
-        status,
-        via,
-        ct,
-        size,
-        ms,
-        retries,
-        url
-    );
-    if !final_url.is_empty() && final_url != url {
-        s.push_str(&format!("    最终: {final_url}\n"));
-    }
-    if let Some(wf) = t["windowFetchError"].as_str()
-        && !wf.is_empty()
-    {
-        s.push_str(&format!("    页内 fetch 回退: {wf}\n"));
-    }
-    if !err.is_empty() {
-        s.push_str(&format!("    错误: {err}\n"));
-    }
-    if !head.is_empty() && (!ok || ct.contains("html")) {
-        s.push_str(&format!("    首部预览: {head}\n"));
-    }
-    s
-}
-
-fn log_ingest_run(req: &IngestRequest, result: &Value) {
-    let ts = now_iso();
-    let traces: Vec<Value> = if !req.client_traces.is_empty() {
-        req.client_traces.clone()
-    } else {
-        req.files.iter().filter(|f| !f.trace.is_null()).map(|f| f.trace.clone()).collect()
-    };
-
-    let json_record = json!({
-        "ts": ts,
-        "event": "ingest",
-        "pageUrl": req.paper.url,
-        "doi": req.paper.doi,
-        "pmid": req.paper.pmid,
-        "paperId": result["paperId"],
-        "paperTitle": result["paperTitle"],
-        "libraryId": result["libraryId"],
-        "libraryName": result["libraryName"],
-        "paperAdded": result["paperAdded"],
-        "clientTraces": traces,
-        "saved": result["saved"],
-        "skipped": result["skipped"],
-        "failed": result["failed"],
-    });
-
-    let mut text = format!(
-        "============================================================\n[{ts}] [INGEST] 文献库「{}」 | {} | 条目: {}\n页面: {} | DOI: {}\n",
-        result["libraryName"].as_str().unwrap_or(""),
-        result["paperTitle"].as_str().unwrap_or(""),
-        if result["paperAdded"].as_bool() == Some(true) { "新建入库" } else { "已在库中" },
-        req.paper.url,
-        req.paper.doi
-    );
-    for t in &traces {
-        text.push_str(&format_client_trace_line(t));
-    }
-    if let Some(arr) = result["saved"].as_array() {
-        for x in arr {
-            text.push_str(&format!(
-                "  [入库成功] {} ({}, {} bytes) 备注=\"{}\"\n",
-                x["fileName"].as_str().unwrap_or(""),
-                x["kind"].as_str().unwrap_or(""),
-                x["sizeBytes"].as_u64().unwrap_or(0),
-                x["note"].as_str().unwrap_or("")
-            ));
-        }
-    }
-    if let Some(arr) = result["skipped"].as_array() {
-        for x in arr {
-            text.push_str(&format!("  [已存在跳过] {}\n", x["fileName"].as_str().unwrap_or("")));
-        }
-    }
-    if let Some(arr) = result["failed"].as_array() {
-        for x in arr {
-            text.push_str(&format!(
-                "  [校验/写入失败] {} ({}) -> {}\n",
-                x["fileName"].as_str().unwrap_or(""),
-                x["url"].as_str().unwrap_or(""),
-                x["reason"].as_str().unwrap_or("")
-            ));
-        }
-    }
-    append_log_record(&json_record, &text);
-}
-
-fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
-fn render_logs_html() -> String {
-    let dir = logs_dir();
-    let jsonl_path = dir.join("bridge.jsonl");
-    let raw = std::fs::read_to_string(&jsonl_path).unwrap_or_default();
-    let entries: Vec<Value> = raw
-        .lines()
-        .rev()
-        .take(60)
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .collect();
-
-    let mut cards = String::new();
-    if entries.is_empty() {
-        cards.push_str("<div class='empty'>暂无日志记录。在期刊页面执行一次抓取或点击诊断后刷新本页即可看到完整追踪记录。</div>");
-    } else {
-        for e in entries {
-            let ts = escape_html(e["ts"].as_str().unwrap_or(""));
-            let ev = escape_html(e["event"].as_str().unwrap_or(""));
-            let title = escape_html(e["paperTitle"].as_str().unwrap_or("（无标题）"));
-            let page_url = escape_html(e["pageUrl"].as_str().unwrap_or(""));
-            let lib = escape_html(e["libraryName"].as_str().unwrap_or(""));
-            let saved_n = e["saved"].as_array().map_or(0, Vec::len);
-            let skip_n = e["skipped"].as_array().map_or(0, Vec::len);
-            let fail_n = e["failed"].as_array().map_or(0, Vec::len)
-                + e["clientTraces"]
-                    .as_array()
-                    .map_or(0, |a| a.iter().filter(|t| t["ok"].as_bool() == Some(false)).count());
-
-            cards.push_str(&format!(
-                "<div class='card'><div class='head'><div><b>{title}</b> <span class='tag'>{ev}</span></div><div class='meta'>{ts}</div></div>"
-            ));
-            if !page_url.is_empty() {
-                let entry_tag = match e.get("paperAdded").and_then(Value::as_bool) {
-                    Some(true) => " · 条目：<b>新建入库</b>",
-                    Some(false) => " · 条目：已在库中",
-                    None => "",
-                };
-                cards.push_str(&format!(
-                    "<div class='sub'>页面：<a href='{page_url}' target='_blank'>{page_url}</a>{}</div>",
-                    if lib.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · 目标库：<b>{lib}</b>{entry_tag} · 新增附件 {saved_n} / 跳过 {skip_n} / 异常 {fail_n}")
-                    }
-                ));
-            }
-            if let Some(traces) = e["clientTraces"].as_array()
-                && !traces.is_empty()
-            {
-                cards.push_str(
-                    "<div class='sec'>浏览器拉取明细：</div><table><tr><th>状态</th><th>名称</th><th>HTTP / 通道</th><th>类型 / 大小 / 耗时</th><th>URL 与诊断详情</th></tr>",
-                );
-                for t in traces {
-                    let ok = t["ok"].as_bool() == Some(true);
-                    let st = t["httpStatus"].as_i64().unwrap_or(0);
-                    let retries = t["retries"].as_u64().unwrap_or(0);
-                    let ct_raw = t["contentType"].as_str().unwrap_or("-");
-                    let is_html_ct = ct_raw.to_ascii_lowercase().contains("html");
-                    let detail = format!(
-                        "<div><code>{}</code></div>{}{}{}{}",
-                        escape_html(t["requestedUrl"].as_str().unwrap_or("")),
-                        if let Some(fu) = t["finalUrl"].as_str()
-                            && !fu.is_empty()
-                            && Some(fu) != t["requestedUrl"].as_str()
-                        {
-                            format!("<div class='muted'>↳ 跳转：<code>{}</code></div>", escape_html(fu))
-                        } else {
-                            String::new()
-                        },
-                        if let Some(wf) = t["windowFetchError"].as_str()
-                            && !wf.is_empty()
-                        {
-                            format!("<div class='muted'>页内 fetch 回退：<code>{}</code></div>", escape_html(wf))
-                        } else {
-                            String::new()
-                        },
-                        if let Some(err) = t["error"].as_str()
-                            && !err.is_empty()
-                        {
-                            format!("<div class='err'>错误：{}</div>", escape_html(err))
-                        } else {
-                            String::new()
-                        },
-                        if let Some(hp) = t["headPreview"].as_str()
-                            && !hp.is_empty()
-                            && (!ok || is_html_ct)
-                        {
-                            format!("<div class='muted'>响应头/首部：<code>{}</code></div>", escape_html(hp))
-                        } else {
-                            String::new()
-                        },
-                    );
-                    cards.push_str(&format!(
-                        "<tr><td><span class='pill {}'>{}</span></td><td>{}</td><td>HTTP {st}<br><span class='muted'>{}</span>{}</td><td>{}<br><span class='muted'>{} B · {} ms</span></td><td>{detail}</td></tr>",
-                        if ok { "ok" } else { "bad" },
-                        if ok { "OK" } else { "FAIL" },
-                        escape_html(t["label"].as_str().unwrap_or("")),
-                        escape_html(t["via"].as_str().unwrap_or("")),
-                        if retries > 0 { format!("<br><span class='warn'>重试 {retries} 次</span>") } else { String::new() },
-                        escape_html(ct_raw),
-                        t["sizeBytes"].as_u64().unwrap_or(0),
-                        t["elapsedMs"].as_u64().unwrap_or(0),
-                    ));
-                }
-                cards.push_str("</table>");
-            }
-            if let Some(failed) = e["failed"].as_array()
-                && !failed.is_empty()
-            {
-                cards.push_str("<div class='sec'>后端文件校验失败：</div><ul>");
-                for f in failed {
-                    cards.push_str(&format!(
-                        "<li class='err'><b>{}</b> (<code>{}</code>)：{}</li>",
-                        escape_html(f["fileName"].as_str().unwrap_or("")),
-                        escape_html(f["url"].as_str().unwrap_or("")),
-                        escape_html(f["reason"].as_str().unwrap_or(""))
-                    ));
-                }
-                cards.push_str("</ul>");
-            }
-            let pretty = escape_html(&serde_json::to_string_pretty(&e).unwrap_or_default());
-            cards.push_str(&format!("<details><summary>展开原始 JSON 记录</summary><pre>{pretty}</pre></details></div>"));
-        }
-    }
-
-    format!(
-        "<!doctype html><html><head><meta charset='utf-8'><title>Wisp Bridge 诊断日志</title>\
-        <style>body{{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;background:#f7f6f2;color:#1c1917;margin:0;padding:24px;font-size:13px;}}\
-        .top{{max-width:1160px;margin:0 auto 16px;display:flex;justify-content:space-between;align-items:center;}}\
-        .path{{color:#57534e;font-size:12px;}} .btn{{padding:6px 12px;border-radius:6px;border:1px solid #d6d3cd;background:#fff;cursor:pointer;text-decoration:none;color:#1c1917;}}\
-        .wrap{{max-width:1160px;margin:0 auto;display:flex;flex-direction:column;gap:14px;}}\
-        .card{{background:#fff;border:1px solid #e2dfd7;border-radius:10px;padding:14px 16px;box-shadow:0 2px 8px rgba(0,0,0,0.04);}}\
-        .head{{display:flex;justify-content:space-between;gap:12px;font-size:14px;}} .meta{{color:#78716c;font-size:12px;flex:none;}}\
-        .sub{{margin-top:4px;color:#57534e;font-size:12px;word-break:break-all;}} .sec{{margin:10px 0 6px;font-weight:600;color:#44403c;}}\
-        .tag{{background:#f1efe9;padding:1px 6px;border-radius:4px;font-size:11px;font-weight:500;margin-left:6px;}}\
-        table{{width:100%;border-collapse:collapse;font-size:12px;}} th,td{{border:1px solid #eceae4;padding:6px 8px;text-align:left;vertical-align:top;}} th{{background:#faf9f6;}}\
-        code{{background:#f5f4f0;padding:1px 4px;border-radius:3px;word-break:break-all;font-size:11.5px;}}\
-        .pill{{padding:2px 6px;border-radius:4px;font-weight:600;font-size:11px;}} .ok{{background:#e6f2ec;color:#1d6b46;}} .bad{{background:#fee2e2;color:#b91c1c;}}\
-        .err{{color:#b91c1c;margin-top:3px;}} .warn{{color:#b45309;}} .muted{{color:#78716c;font-size:11.5px;}}\
-        details{{margin-top:8px;}} summary{{cursor:pointer;color:#57534e;font-size:12px;}} pre{{background:#1c1917;color:#e7e5e4;padding:10px;border-radius:6px;overflow-x:auto;font-size:11.5px;}}\
-        .empty{{background:#fff;padding:28px;border-radius:10px;border:1px dashed #d6d3cd;color:#78716c;text-align:center;}}</style></head>\
-        <body><div class='top'><div><h2 style='margin:0 0 4px;'>Wisp Study Local Bridge v{} · 抓取诊断日志</h2>\
-        <div class='path'>本地日志文件：<code>{}</code> &nbsp;|&nbsp; JSONL：<code>{}</code></div></div>\
-        <a class='btn' href='/logs'>↻ 刷新日志</a></div><div class='wrap'>{cards}</div></body></html>",
-        env!("CARGO_PKG_VERSION"),
-        escape_html(&dir.join("bridge.log").display().to_string()),
-        escape_html(&jsonl_path.display().to_string()),
-    )
 }
 
 #[cfg(test)]
@@ -3000,7 +2720,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
             },
             "files": [
                 {
-                    "url": "https://pdf.sciencedirectassets.com/main.pdf",
+                    "url": "https://pdf.sciencedirectassets.com/main.pdf?X-Amz-Signature=SECRET",
                     "fileName": "main.pdf",
                     "kind": "fulltext",
                     "dataBase64": encode_b64(&main_pdf)
@@ -3055,6 +2775,16 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         assert_eq!(body3["saved"][0]["fileName"], "Li & Chen 2025.pdf");
         assert_eq!(body3["saved"][0]["pages"], 2);
         let recorded_rpc = std::fs::read_to_string(&state_file).unwrap();
+        assert!(!recorded_rpc.contains("SECRET"));
+        let mismatch: IngestRequest = serde_json::from_value(json!({
+            "libraryId":"L-ibd", "paperId":"P-other", "paper":{"doi":"10.1053/j.gastro.2025.01.001"}
+        })).unwrap();
+        assert!(handle_ingest(&mcp, &mismatch).unwrap_err().to_string().contains("不一致"));
+        let weak: IngestRequest = serde_json::from_value(json!({
+            "libraryId":"L-ibd", "paper":{"title":"showPdf"}
+        })).unwrap();
+        assert!(handle_ingest(&mcp, &weak).unwrap_err().to_string().contains("无法确认"));
+        assert_eq!(std::fs::read_to_string(&state_file).unwrap(), recorded_rpc);
         assert!(recorded_rpc.contains("同行评议 · Elsevier · Supplementary Data 1"), "{recorded_rpc}");
         assert!(recorded_rpc.contains("\"source\":\"Elsevier\""), "{recorded_rpc}");
 
@@ -3127,7 +2857,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
             println!("Skipping real wisp contract test: no local wisp installation found.");
             return;
         };
-        let Ok(ver_out) = Command::new(&real_wisp.path).arg("version").output() else {
+        let Ok(ver_out) = wisp_command(&real_wisp.path).arg("version").output() else {
             println!("Skipping real wisp contract test: failed to invoke wisp version.");
             return;
         };
@@ -3145,12 +2875,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         let temp_data = temp_home.join("data");
         std::fs::create_dir_all(&temp_data).unwrap();
 
-        // Point isolated WISP_STUDY_HOME to temp_data and mirror `cli.json` pointing to the real `wisp` binary.
-        std::fs::write(
-            temp_home.join("settings.json"),
-            serde_json::to_vec_pretty(&json!({ "dataDir": temp_data })).unwrap(),
-        )
-        .unwrap();
+        // wisp_command passes --data-dir explicitly for this isolated test.
         std::fs::write(
             temp_home.join("cli.json"),
             serde_json::to_vec_pretty(&json!({
@@ -3167,7 +2892,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         }
 
         // Create an isolated library using the real `wisp` CLI.
-        let create_out = Command::new(&real_wisp.path)
+        let create_out = wisp_command(&real_wisp.path)
             .args(["create_library", "--name", "IBD 单细胞", "--topic", "Crohn disease", "--color", "green"])
             .output()
             .unwrap();
@@ -3343,14 +3068,14 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         assert_eq!(body4["skipped"].as_array().unwrap().len(), 1);
 
         // 5. Verify via real `wisp read_fulltext` & `search_fulltext --in all` that both main PDF and Peer Review supplement PDF pages were indexed.
-        let main_ft = Command::new(&real_wisp.path)
+        let main_ft = wisp_command(&real_wisp.path)
             .args(["read_fulltext", "--library", &lib_id, "--paper-id", &paper_id])
             .output()
             .unwrap();
         let main_ft_json: Value = serde_json::from_slice(&main_ft.stdout).unwrap();
         assert_eq!(main_ft_json["pages"].as_array().unwrap().len(), 2, "{main_ft_json}");
 
-        let peer_search = Command::new(&real_wisp.path)
+        let peer_search = wisp_command(&real_wisp.path)
             .args([
                 "search_fulltext",
                 "--library",
@@ -3486,7 +3211,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
             println!("Skipping WeChat real wisp test: no local wisp installation found.");
             return;
         };
-        let Ok(ver_out) = Command::new(&real_wisp.path).arg("version").output() else { return };
+        let Ok(ver_out) = wisp_command(&real_wisp.path).arg("version").output() else { return };
         let Ok(ver_json) = serde_json::from_slice::<Value>(&ver_out.stdout) else { return };
         if ver_json["contract"].as_u64() != Some(u64::from(SUPPORTED_CONTRACT)) {
             return;
@@ -3497,11 +3222,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         let temp_data = temp_home.join("data");
         std::fs::create_dir_all(&temp_data).unwrap();
 
-        std::fs::write(
-            temp_home.join("settings.json"),
-            serde_json::to_vec_pretty(&json!({ "dataDir": temp_data })).unwrap(),
-        )
-        .unwrap();
+        // wisp_command passes --data-dir explicitly for this isolated test.
         std::fs::write(
             temp_home.join("cli.json"),
             serde_json::to_vec_pretty(&json!({
@@ -3517,7 +3238,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
             std::env::set_var("WISP_STUDY_HOME", &temp_home);
         }
 
-        let create_out = Command::new(&real_wisp.path)
+        let create_out = wisp_command(&real_wisp.path)
             .args(["create_library", "--name", "公众号精选", "--topic", "Bioinformatics", "--color", "green"])
             .output()
             .unwrap();
@@ -3624,7 +3345,7 @@ fn extract_field_values(s: &str, key: &str) -> Vec<String> {
         assert_eq!(body3["skipped"].as_array().unwrap().len(), 2, "{body3}");
 
         // Verify Wisp Study natively indexed the Markdown code snippet into `search_fulltext`.
-        let search_out = Command::new(&real_wisp.path)
+        let search_out = wisp_command(&real_wisp.path)
             .args([
                 "search_fulltext",
                 "--library",

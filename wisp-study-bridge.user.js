@@ -2,14 +2,13 @@
 // @name         Wisp Study 内网全文与附件助手
 // @namespace    https://github.com/jarxunlai/wisp-bridge
 // @homepageURL  https://github.com/jarxunlai/wisp-bridge
-// @version      0.4.3
+// @version      0.6.0
 // @description  在期刊与微信公众号页面复用浏览器会话，一键将正文（PDF / 结构化 Markdown）、补充材料（Supplement / 副表）、推文配图与同行评议（Peer Review）送入本地 Wisp Study 文献库
 // @author       Wisp Study Local Bridge
 // @match        *://*/*
 // @updateURL    http://127.0.0.1:19421/wisp-study-bridge.user.js
 // @downloadURL  http://127.0.0.1:19421/wisp-study-bridge.user.js
 // @grant        GM_xmlhttpRequest
-// @grant        GM_cookie
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_getValue
@@ -67,6 +66,7 @@
 (function () {
   'use strict';
 
+  const SCRIPT_VERSION = '0.6.0';
   const BRIDGE_BASE = 'http://127.0.0.1:19421';
   const BRIDGE_HEADER = 'wisp-local-v1';
 
@@ -105,6 +105,7 @@
     const m = decoded.match(/\b(10\.\d{4,9}\/[-._;()/:A-Z0-9]+)/i);
     if (!m) return '';
     return m[1]
+      .replace(/\/(?:MediaObjects|attachment|suppl_file)\/.*$/i, '')
       .replace(/(\/(full|abstract|pdf|epdf|pdfdirect|pdfft|supplementary|html|meta|summary))+$/i, '')
       .replace(/\.(pdf|html|full)$/i, '')
       .replace(/[.,;)\]]+$/, '');
@@ -662,40 +663,75 @@
     }
   }
 
-  const RECENT_CTX_KEY = 'wisp_recent_paper_v1';
-  const GENERIC_STEM_WORDS = new Set(['article', 'articles', 'content', 'download', 'pdf', 'main', 'fulltext', 'full', 'supplement', 'supplementary', 'silverchair', 'watermark', 'sciencedirectassets', 'backfile']);
-
-  function saveRecentPaperCtx(meta, pdfUrls, selectedLibrary) {
-    if (!meta || document.contentType === 'application/pdf') return;
-    if (!meta.doi && (!meta.title || meta.title.length < 12)) return;
+  // Store only stable identity and file keys. Multiple papers may be open at once.
+  const RECENT_CTX_KEY = 'wisp_paper_contexts_v2';
+  const CTX_TTL = 30 * 60 * 1000;
+  function paperContexts() {
     try {
-      const payload = {
-        ts: Date.now(),
-        meta,
-        pdfUrls: (pdfUrls || []).slice(0, 6),
-        selectedLibrary: selectedLibrary || ''
-      };
-      if (typeof GM_setValue === 'function') GM_setValue(RECENT_CTX_KEY, JSON.stringify(payload));
+      const arr = JSON.parse(GM_getValue(RECENT_CTX_KEY, '[]'));
+      return arr.filter(c => c.meta && Array.isArray(c.files) && Date.now() - c.ts < CTX_TTL);
+    } catch { return []; }
+  }
+
+  function publisherId(raw) {
+    try {
+      const u = new URL(raw);
+      if (!/(^|\.)(cell\.com|sciencedirect\.com|sciencedirectassets\.com|elsevier\.com|thelancet\.com)$/i.test(u.hostname)) return '';
+      const token = u.searchParams.get('pii') || decodeURIComponent(u.pathname).match(/\/(S[0-9X()-]{15,24})(?:\.pdf|\/|$)/i)?.[1];
+      const pii = (token || '').toUpperCase().replace(/[-()]/g, '');
+      return /^S[0-9X]{16}$/.test(pii) ? pii : '';
+    } catch { return ''; }
+  }
+
+  function isSupplementUrl(raw) {
+    try {
+      return /\/(?:MediaObjects|attachment|suppl_file|esm)\/|\/(?:mmc\d+|[^/]*_MOESM\d+_ESM)\.[a-z0-9]+$/i.test(new URL(raw).pathname);
+    } catch { return false; }
+  }
+
+  function assetTitle(title) {
+    return /^(?:show\s*pdf|download(?:pdf)?|article(?:-pdf)?|main|fulltext|attachment|content|pdf(?:direct| document)?|pdfft|epdf|untitled|document|supplement|mmc\d+|[^\s]*moesm[^\s]*|[a-z]{2,5}\d{3,6}|s[\d()-]{14,})$/i.test((title || '').trim().replace(/\.pdf$/i,''));
+  }
+
+  function saveRecentPaperCtx(meta, items, library, match) {
+    if (!meta || meta.manual || meta.isWechat || document.contentType === 'application/pdf' || !library) return;
+    if (!meta.doi && !meta.pmid && (!meta.title || meta.title.length < 12 || assetTitle(meta.title))) return;
+    const key = (meta.doi || meta.pmid || meta.url).toLowerCase();
+    const files = [];
+    for (const it of items) {
+      if (it.localBytes || !it.url || it.id.startsWith('custom-')) continue;
+      for (const url of [it.url, ...(it.fallbackUrls || [])]) {
+        files.push({ key: dedupeUrlKey(url), pii: publisherId(url), kind: it.kind, roleHint: it.roleHint, label: it.label });
+      }
+    }
+    const {title, doi, pmid, authors, journal, year} = meta;
+    const ctx = {
+      ts: Date.now(), key, pii: publisherId(meta.url), selectedLibrary: library, paperId: match?.id || '',
+      meta: {title, doi, pmid, authors, journal, year, url: dedupeUrlKey(meta.url)}, files: files.slice(0,120)
+    };
+    try {
+      const keep = paperContexts().filter(c => c.key !== key);
+      GM_setValue(RECENT_CTX_KEY, JSON.stringify([ctx,...keep].slice(0,24)));
     } catch {}
   }
 
-  function tryInheritRecentPaperCtx(rawTitle) {
-    try {
-      if (typeof GM_getValue !== 'function') return null;
-      const raw = GM_getValue(RECENT_CTX_KEY, '');
-      if (!raw) return null;
-      const saved = typeof raw === 'string' ? JSON.parse(raw) : raw;
-      if (!saved || !saved.meta || Date.now() - (saved.ts || 0) > 20 * 60 * 1000) return null;
-      const hay = `${saved.meta.doi || ''} ${saved.meta.pmid || ''} ${saved.meta.url || ''} ${(saved.pdfUrls || []).join(' ')}`.toLowerCase();
-      const tokens = `${location.pathname} ${rawTitle || ''}`
-        .split(/[^a-z0-9]+/i)
-        .map(s => s.trim().toLowerCase())
-        .filter(s => s.length >= 5 && !GENERIC_STEM_WORDS.has(s) && !/^\d{1,4}$/.test(s));
-      if (tokens.some(tok => hay.includes(tok))) {
-        return saved;
-      }
-    } catch {}
-    return null;
+  function tryInheritRecentPaperCtx(doi) {
+    const u = new URL(location.href);
+    const key = dedupeUrlKey(u.href), pii = publisherId(u.href);
+    const oup = /(^|\.)silverchair\.com$/i.test(u.hostname) && u.pathname.match(/\/([a-z]{2,5}\d{3,6})\.pdf$/i)?.[1]?.toLowerCase();
+    const candidates = [];
+    for (const c of paperContexts()) {
+      const parent = (c.meta.doi || '').toLowerCase();
+      if (doi && parent && doi.toLowerCase() !== parent) continue;
+      if (pii && c.pii && pii !== c.pii) continue;
+      const entry = c.files.find(f => f.key === key);
+      const matchesPii = pii && (pii === c.pii || c.files.some(f => f.pii === pii && f.kind === 'fulltext'));
+      const score = entry ? 4 : doi && parent === doi.toLowerCase() ? 3 : matchesPii ? 2
+        : oup && parent.endsWith('/' + oup) && /(^|\.)oup\.com$/i.test(new URL(c.meta.url).hostname) ? 1 : 0;
+      if (score) candidates.push({ ...c, entry, score });
+    }
+    candidates.sort((a,b)=>b.score-a.score);
+    return candidates[0]?.score > (candidates[1]?.score || 0) ? candidates[0] : null;
   }
 
   function isAggregatorHost(hostname) {
@@ -762,10 +798,11 @@
       return cachedWechatBundle.meta;
     }
     cachedWechatBundle = null;
+    const directPdf = document.contentType === 'application/pdf';
     let doi = extractDoiFromText(metaContent(['citation_doi', 'prism.doi', 'bepress_citation_doi', 'dc.identifier.doi', 'dc.identifier']))
-      || extractDoiFromText(location.href);
-    if (!doi) {
-      const doiLink = document.querySelector('a[href*="doi.org/10."]');
+      || extractDoiFromText(location.pathname);
+    if (!doi && !directPdf) {
+      const doiLink = document.querySelector('a[rel="canonical"][href*="doi.org/10."], .doi a[href*="doi.org/10."], a[data-ga-label="doi"]');
       if (doiLink) doi = extractDoiFromText(doiLink.href);
     }
     let pmid = metaContent(['citation_pmid']).replace(/\D+/g, '');
@@ -779,17 +816,18 @@
       const h1 = document.querySelector('h1.c-article-title, h1.article-header__title, span.title-text, h1.heading-title, h1');
       if (h1) title = h1.textContent.trim();
     }
-    if (!title && document.contentType === 'application/pdf') {
-      title = decodeURIComponent(location.pathname.split('/').pop() || 'PDF Document').replace(/\.pdf$/i, '');
+    if (directPdf) {
+      const ctx = tryInheritRecentPaperCtx(doi);
+      const asSupp = isSupplementUrl(location.href) || ctx?.entry?.kind === 'supplement';
+      const parent = ctx?.meta || { title: '', doi, pmid, url: doi ? doiToResolverUrl(doi) : location.href };
+      return {
+        ...parent, doi: doi || parent.doi, pdfTab: true, originLibrary: ctx?.selectedLibrary || '',
+        originPaper: ctx?.paperId || '', attachment: asSupp,
+        fileRole: asSupp ? (ctx?.entry?.kind === 'supplement' ? ctx.entry.roleHint : 'supplement') : 'fulltext',
+        fileLabel: ctx?.entry?.label || '', needsIdentity: !(doi || pmid || ctx)
+      };
     }
-
-    if (document.contentType === 'application/pdf' && !doi) {
-      const inherited = tryInheritRecentPaperCtx(title);
-      if (inherited && inherited.meta) {
-        return { ...inherited.meta };
-      }
-    }
-
+    if (assetTitle(title)) title = '';
     const authors = metaAll(['citation_author', 'dc.creator']).join('; ');
     const journal = metaContent(['citation_journal_title', 'prism.publicationName', 'dc.source']);
     const dateRaw = metaContent(['citation_publication_date', 'citation_date', 'citation_online_date', 'prism.publicationDate', 'dc.date']);
@@ -802,7 +840,8 @@
     }
     const publisherUrl = findPublisherPageUrl(doi);
 
-    return { title, authors, journal, year, doi, pmid, url: location.href, abstractText, publisherUrl };
+    return { title, authors, journal, year, doi, pmid, url: location.href, abstractText, publisherUrl,
+      needsIdentity: !doi && !pmid && !title };
   }
 
   function findMainPdfUrls() {
@@ -895,10 +934,15 @@
       const h = container.querySelector('h3, h4, h5, strong, b, .captions, .caption, .c-article-supplementary__title, .dataSuppLinkTitle, dt');
       if (h && !a.contains(h)) {
         const candidate = h.textContent.replace(/\s+/g, ' ').trim();
-        if (!SECTION_HEADING_RE.test(candidate)) heading = candidate;
+        if (!SECTION_HEADING_RE.test(candidate) || /^(?:supplementary information|supplemental information)$/i.test(candidate)) heading = candidate;
       }
     }
 
+    const descriptive = container?.querySelector('.caption, .captions, .c-article-supplementary__description, .description, figcaption, p');
+    const description = (descriptive?.textContent || '').replace(/\s+/g, ' ').trim();
+    if (description && !descriptive.contains(a) && description !== heading && /(?:table|data|supplement|figure|source)/i.test(heading + ' ' + direct + ' ' + description)) {
+      return [heading || direct, description].filter(Boolean).join(' · ').slice(0, 140);
+    }
     if (heading && (!direct || GENERIC_LINK_TEXT_RE.test(direct))) {
       return heading.length <= 100 ? heading : heading.slice(0, 100);
     }
@@ -952,8 +996,8 @@
   function dedupeUrlKey(rawUrl) {
     try {
       const u = new URL(rawUrl, location.href);
-      u.hash = '';
-      const volatileRe = /^(expires|signature|key-pair-id|policy|token|x-amz-[a-z0-9_-]+|awsaccesskeyid|md5|pid|download|utm_[a-z0-9_]+)$/i;
+      u.hash = ''; u.username = ''; u.password = '';
+      const volatileRe = /^(expires|signature|key-pair-id|policy|token|auth|access_token|guestaccesskey|sig|_returnurl|x-amz-[a-z0-9_-]+|awsaccesskeyid|md5|pid|download|utm_[a-z0-9_]+)$/i;
       for (const k of Array.from(u.searchParams.keys())) {
         if (volatileRe.test(k)) u.searchParams.delete(k);
       }
@@ -988,7 +1032,7 @@
     return '';
   }
 
-  function scanCandidates() {
+  function scanCandidates(meta = state.meta) {
     if (isWechatArticlePage()) {
       const bundle = cachedWechatBundle || collectWechatMetadataAndContent();
       cachedWechatBundle = bundle;
@@ -1044,27 +1088,29 @@
     seen.add(pageDedupe);
 
     const mainPdfUrls = findMainPdfUrls();
+    const mainKeys = new Set(mainPdfUrls.map(dedupeUrlKey));
     if (mainPdfUrls.length) {
       for (const u of mainPdfUrls) {
         seen.add(u.split('#')[0]);
         seen.add(dedupeUrlKey(u));
       }
       const primaryMain = mainPdfUrls[0];
+      const asSupp = !!meta?.attachment;
       items.push({
         id: 'main-pdf',
         url: primaryMain,
         fallbackUrls: mainPdfUrls.slice(1),
-        fileName: guessFileName(primaryMain, '正文 PDF'),
-        label: '正文 PDF',
-        kind: 'fulltext',
-        roleHint: 'fulltext',
+        fileName: guessFileName(primaryMain, asSupp ? '补充材料.pdf' : '正文 PDF'),
+        label: meta?.fileLabel || (asSupp ? guessFileName(primaryMain, '补充材料 PDF') : '正文 PDF'),
+        kind: asSupp ? 'supplement' : 'fulltext',
+        roleHint: meta?.fileRole || 'fulltext',
         note: '',
         checked: true,
         _domOrder: domSeq++
       });
     }
 
-    const fileExtRe = /\.(pdf|xlsx|xlsm|csv|tsv|docx|pptx|zip|gz|txt|md)(\?|$)/i;
+    const fileExtRe = /\.(pdf|xlsx|xlsm|xls|csv|tsv|docx|pptx|zip|gz|txt|md|mp4|mov|webm|avi|cif|map)(\?|$)/i;
     const suppPathRe = /(\/esm\/|MediaObjects|MOESM|\bmmc\d+|highwire\/filestream|inline-supplementary-material|\/suppl\/|peer[-_]?review[-_]?file)/i;
     const blockedHostRe = /(^|\.)(google\.com|google\.cn|scholar\.google\.[a-z.]+|scopus\.com|webofscience\.com|clarivate\.com|crossref\.org|orcid\.org|altmetric\.com|plu\.mx|mendeley\.com|researchgate\.net|twitter\.com|x\.com|facebook\.com|linkedin\.com)$/i;
 
@@ -1107,6 +1153,7 @@
 
       seen.add(bare);
       const normHref = normalizeWileyPdf(bare);
+      if (mainKeys.has(dedupeUrlKey(normHref))) return;
       const urlKey = dedupeUrlKey(normHref);
       const role = classifyLink(normHref, label, secTitle);
       const fileName = guessFileName(normHref, label);
@@ -1179,20 +1226,7 @@
     };
     items.sort((a, b) => suppPriority(a) - suppPriority(b) || (a._domOrder - b._domOrder));
 
-    let autoCheckedSupps = 0;
-    for (const it of items) {
-      if (it.kind === 'fulltext') {
-        it.checked = true;
-      } else if (it._isImage || it._isArchive) {
-        it.checked = false;
-      } else if (autoCheckedSupps < 12) {
-        it.checked = true;
-        autoCheckedSupps++;
-      } else {
-        it.checked = false;
-      }
-    }
-
+    selectMissing(items, null);
     return items;
   }
 
@@ -1201,6 +1235,13 @@
       const timeoutMs = opts.timeout || 120000;
       let settled = false;
       let handle = null;
+      const abort = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        try { handle?.abort?.(); } catch {}
+        reject(opts.signal.reason || new Error('下载已停止'));
+      };
       const timer = setTimeout(() => {
         if (settled) return;
         settled = true;
@@ -1235,70 +1276,15 @@
           reject(new Error('请求超时'));
         }
       };
-      if (typeof opts.fetch === 'boolean') details.fetch = opts.fetch;
-      if (opts.cookie) details.cookie = opts.cookie;
-      if (opts.cookiePartition) details.cookiePartition = opts.cookiePartition;
-      handle = GM_xmlhttpRequest(details);
+      if (opts.signal) {
+        if (opts.signal.aborted) return abort();
+        opts.signal.addEventListener('abort', abort, { once: true });
+      }
+      if (opts.onProgress) details.onprogress = e => {
+        if (!settled) opts.onProgress(e.loaded, e.total || 0);
+      };
+        handle = GM_xmlhttpRequest(details);
     });
-  }
-
-  function gmCookieListOnce(query) {
-    return new Promise(resolve => {
-      const fn = (typeof GM_cookie === 'object' && GM_cookie && typeof GM_cookie.list === 'function')
-        ? GM_cookie.list.bind(GM_cookie)
-        : (typeof GM_cookie === 'function' ? GM_cookie : null);
-      if (!fn) {
-        resolve([]);
-        return;
-      }
-      let done = false;
-      const timer = setTimeout(() => {
-        if (!done) {
-          done = true;
-          resolve([]);
-        }
-      }, 1500);
-      try {
-        fn(query, (cookies, err) => {
-          if (done) return;
-          done = true;
-          clearTimeout(timer);
-          resolve(!err && Array.isArray(cookies) ? cookies : []);
-        });
-      } catch {
-        if (!done) {
-          done = true;
-          clearTimeout(timer);
-          resolve([]);
-        }
-      }
-    });
-  }
-
-  async function collectGmCookies(targetUrl) {
-    const merged = new Map();
-    const absorb = list => {
-      for (const c of list || []) {
-        if (c && c.name && typeof c.value === 'string') merged.set(c.name, c.value);
-      }
-    };
-    absorb(await gmCookieListOnce({ url: targetUrl }));
-    absorb(await gmCookieListOnce({ url: targetUrl, partitionKey: {} }));
-    absorb(await gmCookieListOnce({ url: targetUrl, partitionKey: { topLevelSite: location.origin } }));
-    try {
-      const u = new URL(targetUrl, location.href);
-      if (location.hostname === u.hostname || location.hostname.endsWith(`.${u.hostname}`) || u.hostname.endsWith(`.${location.hostname}`)) {
-        for (const part of (document.cookie || '').split(';')) {
-          const eq = part.indexOf('=');
-          if (eq > 0) {
-            const k = part.slice(0, eq).trim();
-            const v = part.slice(eq + 1).trim();
-            if (k && !merged.has(k)) merged.set(k, v);
-          }
-        }
-      }
-    } catch {}
-    return Array.from(merged.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
   }
 
   async function bridgeGetStatus(meta, libraryId) {
@@ -1336,7 +1322,7 @@
     });
     const parsed = JSON.parse(res.responseText || '{}');
     if (res.status >= 400 || !parsed.ok) {
-      throw new Error(parsed.error || `入库失败 (HTTP ${res.status})`);
+      throw Object.assign(new Error(parsed.error || `入库失败 (HTTP ${res.status})`), { logged: parsed.logged });
     }
     return parsed;
   }
@@ -1398,7 +1384,7 @@
           reason: '站点返回「Preparing to download」下载准备页，未直接返回文件内容'
         };
       }
-      if (/just a moment|attention required|cloudflare|verify you are human|security check/i.test(`${title} ${headSample.slice(0, 600)}`)) {
+      if (/just a moment|attention required|cloudflare|verify you are human|security check|security verification/i.test(`${title} ${headSample.slice(0, 600)}`)) {
         return {
           kind: 'challenge_html',
           reason: `站点安全验证页拦截${title ? `（${title}）` : ''}`
@@ -1505,14 +1491,6 @@
     return new Promise(r => setTimeout(r, ms));
   }
 
-  function previewHead(u8) {
-    if (!u8 || !u8.length) return '';
-    if (hasPdfMagic(u8)) return '%PDF-';
-    if (u8.length >= 4 && u8[0] === 0x50 && u8[1] === 0x4b && u8[2] === 0x03 && u8[3] === 0x04) return 'PK\\x03\\x04 (ZIP/XLSX/DOCX)';
-    const txt = new TextDecoder('utf-8', { fatal: false }).decode(u8.subarray(0, Math.min(u8.length, 240))).replace(/\s+/g, ' ').trim();
-    return txt.slice(0, 140);
-  }
-
   function parseHeaderValue(rawHeaders, name) {
     if (!rawHeaders) return '';
     const re = new RegExp(`^${name}\\s*:\\s*(.+)$`, 'im');
@@ -1521,147 +1499,138 @@
   }
 
   function retryWaitMs(retryAfterHeader, attempt) {
-    const secs = parseFloat(retryAfterHeader || '');
-    if (!Number.isNaN(secs) && secs > 0 && secs <= 30) return Math.round(secs * 1000);
-    return [2400, 4800, 8500][attempt] || 6000;
+    const header = (retryAfterHeader || '').trim();
+    if (header) {
+      const ms = /^\d+$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now();
+      if (Number.isFinite(ms)) return Math.max(0, ms);
+    }
+    return [2400,4800,8500][attempt] || 6000;
   }
 
-  async function fetchRawBytes(url, onRetryNote) {
-    const t0 = Date.now();
-    let retries = 0;
-    const maxRetries = 3;
-    let windowFetchError = '';
+  function stopError(kind, message) {
+    return Object.assign(new Error(message), { _kind: kind });
+  }
 
-    // 1. Same-origin window.fetch (carries exact tab Cloudflare clearance & session cookies).
+  function waitForDownload(ms, signal) {
+    if (!signal) return sleep(ms);
+    signal.throwIfAborted();
+    return new Promise((resolve, reject) => {
+      const done = () => { signal.removeEventListener('abort', abort); resolve(); };
+      const timer = setTimeout(done, ms);
+      function abort() { clearTimeout(timer); reject(signal.reason); }
+      signal.addEventListener('abort', abort, { once:true });
+    });
+  }
+
+  // The Rust receiver accepts a 200 MiB JSON body. Keep margin for metadata and base64.
+  const MAX_RAW_BYTES = 144 * 1024 * 1024;
+  const BATCH_BYTES = 32 * 1024 * 1024;
+  const DOWNLOAD_TIMEOUT = 180000;
+  function checkLength(size) {
+    if (size > MAX_RAW_BYTES) throw stopError('too_large','超过单文件 144 MiB 上限，请单独在 Wisp 导入');
+  }
+
+  async function readResponse(response, progress) {
+    const total = Number(response.headers.get('content-length')) || 0;
+    checkLength(total);
+    if (!response.body?.getReader) {
+      const data = new Uint8Array(await response.arrayBuffer());
+      checkLength(data.length);
+      return data;
+    }
+    const reader = response.body.getReader();
+    const parts = [];
+    let size = 0;
     try {
-      const target = new URL(url, location.href);
-      if (target.origin === location.origin) {
-        for (let attempt = 0; attempt <= maxRetries; attempt++) {
-          const r = await window.fetch(target.href, { credentials: 'include' });
-          const ct = r.headers.get('content-type') || '';
-          if (r.ok) {
-            const buf = await r.arrayBuffer();
-            const bytes = new Uint8Array(buf);
-            return {
-              bytes,
-              finalUrl: r.url || target.href,
-              via: 'window.fetch',
-              httpStatus: r.status,
-              contentType: ct,
-              retries,
-              elapsedMs: Date.now() - t0,
-              windowFetchError: ''
-            };
-          }
-          const maxSameOriginAttempts = r.status === 403 ? 2 : maxRetries;
-          if (r.status === 403 || r.status === 429 || r.status === 502 || r.status === 503 || r.status === 504) {
-            if (attempt < maxSameOriginAttempts) {
-              retries++;
-              const wait = retryWaitMs(r.headers.get('retry-after'), attempt);
-              if (onRetryNote) onRetryNote(`HTTP ${r.status} 站点频控，在当前标签页等待 ${(wait / 1000).toFixed(1)}s 后重试 (${retries}/${maxSameOriginAttempts})…`);
-              await sleep(wait);
-              continue;
-            }
-          }
-          if (r.status === 404 || r.status === 410) {
-            const err = new Error(`HTTP ${r.status}`);
-            err._trace = { via: 'window.fetch', httpStatus: r.status, contentType: ct, finalUrl: r.url || target.href, retries, elapsedMs: Date.now() - t0 };
-            throw err;
-          }
-          windowFetchError = `HTTP ${r.status}`;
-          break;
-        }
+      for (;;) {
+        const {value,done} = await reader.read();
+        if (done) break;
+        size += value.length;
+        checkLength(size);
+        parts.push(value);
+        progress?.(size,total);
       }
-    } catch (e) {
-      if (e && e._trace) throw e;
-      // Commonly TypeError: Failed to fetch when same-origin PDF endpoint 302-redirects to a cross-origin CDN without CORS.
-      windowFetchError = (e && e.message) ? e.message : String(e);
-    }
-
-    // 2. Cross-origin capable GM_xmlhttpRequest with Referer, MV3 fetch transport escalation, and GM_cookie fallback.
-    const acceptLang = (navigator.languages && navigator.languages.length ? navigator.languages.join(',') : navigator.language) || 'en-US,en;q=0.9';
-    const gmModes = [
-      { fetch: false, withCookies: false, label: 'GM_xmlhttpRequest', accept: 'application/pdf,application/octet-stream,*/*;q=0.9' },
-      { fetch: true, withCookies: false, label: 'GM_xmlhttpRequest(fetch)', accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8' },
-      { fetch: true, withCookies: true, label: 'GM_xmlhttpRequest(fetch+cookie)', accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,application/pdf,*/*;q=0.8' }
-    ];
-    let modeIdx = 0;
-
-    for (let attempt = 0; attempt <= maxRetries; attempt++) {
-      const mode = gmModes[Math.min(modeIdx, gmModes.length - 1)];
-      let cookieStr = '';
-      if (mode.withCookies) {
-        cookieStr = await collectGmCookies(url);
-      }
-      const res = await gmRequest({
-        method: 'GET',
-        url,
-        fetch: mode.fetch,
-        cookie: cookieStr || undefined,
-        headers: {
-          Accept: mode.accept,
-          'Accept-Language': acceptLang,
-          Referer: location.href
-        },
-        responseType: 'arraybuffer'
-      });
-      const ct = parseHeaderValue(res.responseHeaders, 'content-type');
-      if (res.status >= 200 && res.status < 300) {
-        const bytes = new Uint8Array(res.response || new ArrayBuffer(0));
-        return {
-          bytes,
-          finalUrl: res.finalUrl || url,
-          via: mode.label,
-          httpStatus: res.status,
-          contentType: ct,
-          retries,
-          elapsedMs: Date.now() - t0,
-          windowFetchError
-        };
-      }
-      if (res.status === 403 && modeIdx + 1 < gmModes.length && attempt < maxRetries) {
-        modeIdx++;
-        retries++;
-        const nextLabel = gmModes[modeIdx].label;
-        if (onRetryNote) onRetryNote(`HTTP 403，切换通道 ${nextLabel} 重试 (${retries}/${maxRetries})…`);
-        await sleep(900);
-        continue;
-      }
-      if ((res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504) && attempt < maxRetries) {
-        retries++;
-        const wait = retryWaitMs(parseHeaderValue(res.responseHeaders, 'retry-after'), attempt);
-        if (onRetryNote) onRetryNote(`HTTP ${res.status} 限流/繁忙，等待 ${(wait / 1000).toFixed(1)}s 后自动重试 (${retries}/${maxRetries})…`);
-        await sleep(wait);
-        continue;
-      }
-      const errBytes = res.response ? new Uint8Array(res.response) : new Uint8Array(0);
-      const err = new Error(`HTTP ${res.status}`);
-      err._trace = {
-        via: mode.label,
-        windowFetchError,
-        httpStatus: res.status,
-        contentType: ct,
-        finalUrl: res.finalUrl || url,
-        sizeBytes: errBytes.length,
-        headPreview: previewHead(errBytes),
-        retries,
-        elapsedMs: Date.now() - t0
-      };
-      throw err;
-    }
-    throw new Error('拉取重试次数耗尽');
+    } catch (err) { await reader.cancel().catch(()=>{}); throw err; }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const part of parts) { bytes.set(part,offset); offset += part.length; }
+    return bytes;
   }
 
-  async function fetchSmartBytes(url, expectPdf, onRetryNote) {
-    const first = await fetchRawBytes(url, onRetryNote);
+  async function fetchRawBytes(url, onRetryNote, controls = {}) {
+    const {signal,progress} = controls;
+    const t0 = Date.now();
+    const target = new URL(url,location.href);
+    let useWindow = target.origin === location.origin;
+    let windowFetchError = '';
+    let retries = 0;
+    let trace = {};
+    try {
+      for (;;) {
+        signal?.throwIfAborted();
+        let response, retryAfter;
+        if (useWindow) {
+          try {
+            response = await window.fetch(target.href,{credentials:'include',signal});
+          } catch (err) {
+            signal?.throwIfAborted();
+            windowFetchError = err.message;
+            useWindow = false;
+          }
+        }
+        if (!useWindow) {
+          response = await gmRequest({
+            method:'GET',url,headers:{Accept:'application/pdf,application/octet-stream,*/*;q=0.9'},
+            responseType:'arraybuffer', signal, onProgress:progress, timeout:DOWNLOAD_TIMEOUT
+          });
+        }
+        const status = response.status;
+        const header = name => useWindow ? response.headers.get(name) : parseHeaderValue(response.responseHeaders,name);
+        trace = {
+          requestedUrl:url, finalUrl:(useWindow ? response.url : response.finalUrl) || url,
+          via:useWindow?'window.fetch':'GM_xmlhttpRequest',httpStatus:status,contentType:header('content-type') || '',
+          retries, windowFetchError
+        };
+        if (status >= 200 && status < 300) {
+          const bytes = useWindow ? await readResponse(response, progress) : new Uint8Array(response.response || new ArrayBuffer(0));
+          checkLength(bytes.length);
+          return {...trace, bytes, elapsedMs:Date.now()-t0};
+        }
+        if (useWindow) response.body?.cancel?.().catch(()=>{});
+        if (status === 401 || status === 403) {
+          throw stopError('access','HTTP ' + status + '，请在浏览器打开文件确认访问权限，或拖入已下载文件');
+        }
+        if ([429,502,503,504].includes(status) && retries < 3) {
+          retryAfter = retryWaitMs(header('retry-after'),retries);
+          if (retryAfter <= 30000) {
+            retries++;
+            onRetryNote?.(`HTTP ${status}，等待 ${(retryAfter/1000).toFixed(1)} 秒后重试 (${retries}/3)`);
+            await waitForDownload(retryAfter,signal);
+            continue;
+          }
+        }
+        throw stopError('http','HTTP ' + status + '，请稍后重试');
+      }
+    } catch (err) {
+      const failure = signal?.aborted ? signal.reason : err;
+      failure._trace = {via:useWindow?'window.fetch':'GM_xmlhttpRequest', requestedUrl:url, ...trace, retries, elapsedMs:Math.max(1,Date.now()-t0)};
+      failure._kind ||= failure.message === '请求超时' ? 'timeout' : 'network';
+      throw failure;
+    }
+  }
+
+  async function fetchSmartBytes(url, expectPdf, onRetryNote, controls) {
+    const first = await fetchRawBytes(url, onRetryNote, controls);
     let { bytes, finalUrl, via, httpStatus, contentType, retries, elapsedMs, windowFetchError } = first;
     const wantPdf = !!(expectPdf || /\.pdf(\?|#|$)/i.test(url));
     // Unwrap intermediate HTML PDF viewer wrappers (e.g. ScienceDirect / Gastroenterology / Wiley / Silverchair).
     if (wantPdf && !hasPdfMagic(bytes) && looksLikeHtml(bytes)) {
       const html = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
-      const inner = extractEmbeddedPdfUrl(html, finalUrl);
+      const kind = classifyInvalidPayload(bytes,true)?.kind;
+      const blocked = ['download_interstitial','challenge_html'].includes(kind) || /\/article-abstract\//i.test(finalUrl);
+      const inner = blocked ? '' : extractEmbeddedPdfUrl(html, finalUrl);
       if (inner && inner !== url) {
-        const second = await fetchRawBytes(inner, onRetryNote);
+        const second = await fetchRawBytes(inner, onRetryNote, controls);
         bytes = second.bytes;
         finalUrl = second.finalUrl;
         via = `${via}->${second.via}`;
@@ -1686,7 +1655,6 @@
         httpStatus,
         contentType,
         sizeBytes: bytes.length,
-        headPreview: previewHead(bytes),
         retries,
         elapsedMs
       };
@@ -1705,14 +1673,13 @@
         httpStatus,
         contentType,
         sizeBytes: bytes.length,
-        headPreview: previewHead(bytes),
         retries,
         elapsedMs
       }
     };
   }
 
-  async function fetchItemWithFallbacks(it, onRetryNote, interstitialHosts) {
+  async function fetchItemWithFallbacks(it, onRetryNote, interstitialHosts, controls) {
     const rawCandidates = [it.url, ...(it.fallbackUrls || [])].filter(Boolean);
     if (!rawCandidates.length) throw new Error('无可用下载链接');
 
@@ -1738,8 +1705,8 @@
         requestedUrl: it.url,
         finalUrl: '',
         via: 'short-circuit(interstitial)',
-        httpStatus: 200,
-        contentType: 'text/html',
+        httpStatus: null,
+        contentType: '',
         sizeBytes: 0,
         headPreview: 'Skipped: same-host download interstitial already detected',
         retries: 0,
@@ -1752,13 +1719,15 @@
     for (let uIdx = 0; uIdx < usableCandidates.length; uIdx++) {
       const targetUrl = usableCandidates[uIdx];
       try {
-        const res = await fetchSmartBytes(targetUrl, it.kind === 'fulltext', onRetryNote);
+        if (interstitialHosts.has(new URL(targetUrl,location.href).hostname)) continue;
+        const res = await fetchSmartBytes(targetUrl, it.kind === 'fulltext', onRetryNote, controls);
         if (uIdx > 0 || skippedHost) {
           res.trace.via = `${res.trace.via} (fallback)`;
         }
         return res;
       } catch (err) {
         lastErr = err;
+        if (controls?.signal?.aborted || ['access','challenge_html','too_large'].includes(err?._kind) || err?._trace?.httpStatus === 429) throw err;
         if (err && err._kind === 'download_interstitial') {
           try {
             const h = new URL(targetUrl, location.href).hostname.toLowerCase();
@@ -1830,7 +1799,7 @@
   }
 
   function loadPrefs() {
-    const fallback = { globalAutoHide: false, disabledHosts: [] };
+    const fallback = { globalAutoHide: false, disabledHosts: [], selection: {} };
     try {
       const raw = typeof GM_getValue === 'function' ? GM_getValue(PREFS_KEY, '') : localStorage.getItem(PREFS_KEY);
       if (!raw) return fallback;
@@ -1841,6 +1810,7 @@
         : [];
       return {
         globalAutoHide: Boolean(parsed.globalAutoHide),
+        selection: parsed.selection || {},
         disabledHosts: hosts
       };
     } catch {
@@ -1938,6 +1908,14 @@
     libraries: [],
     selectedLibrary: '',
     matched: null,
+    pending: false,
+    revision: 0,
+    run: null,
+    ocr: [],
+    folded: new Set(),
+    initializedGroups: false,
+    showPrefs: false,
+    editIdentity: false,
     meta: null,
     items: []
   };
@@ -1968,7 +1946,7 @@
     } else if (state.open) {
       const cardEl = shadow.querySelector('.card');
       const cardH = (cardEl && cardEl.offsetHeight) || 320;
-      const effRight = Math.max(10, Math.min(Math.max(10, vw - 330), pos.right));
+      const effRight = Math.max(10, Math.min(Math.max(10, vw - (cardEl?.offsetWidth || 366) - 10), pos.right));
       const effBottom = Math.max(10, Math.min(Math.max(10, vh - cardH - 10), pos.bottom));
       wrap.style.left = 'auto';
       wrap.style.right = `${Math.round(effRight)}px`;
@@ -2076,20 +2054,76 @@
     handleEl.addEventListener('pointercancel', finish);
   }
 
-  function roleBadge(item) {
-    if (item.roleHint === 'wechat_article') return { text: '微信推文', bg: '#dcfce7', fg: '#15803d' };
-    if (item.roleHint === 'wechat_figure') return { text: '推文配图', bg: '#f3e8ff', fg: '#6b21a8' };
-    if (item.kind === 'fulltext' && /\.md$/i.test(item.fileName || '')) return { text: '正文 MD', bg: '#e6f2ec', fg: '#1d6b46' };
-    if (item.kind === 'fulltext') return { text: '正文 PDF', bg: '#e6f2ec', fg: '#1d6b46' };
-    if (item.roleHint === 'peer_review') return { text: '同行评议', bg: '#fef3c7', fg: '#92400e' };
-    if (item.roleHint === 'table') return { text: '补充表格', bg: '#e0ecff', fg: '#1e40af' };
-    if (item.roleHint === 'figure') return { text: '补充图片', bg: '#f3e8ff', fg: '#6b21a8' };
-    return { text: '补充材料', bg: '#f1f0ec', fg: '#57534e' };
-  }
-
   function truncateLabel(s, maxLen) {
     const clean = String(s || '').trim();
     return clean.length <= maxLen ? clean : `${clean.slice(0, maxLen)}…`;
+  }
+
+  const GROUPS = {
+    fulltext: '正文', peer_review: '同行评议', table: '补充表格', supplement: '补充材料',
+    methods: '补充方法', reporting: '报告摘要', archive: '数据压缩包', video: '视频', figure: '图片'
+  };
+  function groupKey(it) {
+    if (it.kind === 'fulltext') return 'fulltext';
+    if (it._isImage || ['figure', 'wechat_figure'].includes(it.roleHint)) return 'figure';
+    if (it._isArchive || ARCHIVE_SUPP_EXT_RE.test(it.fileName)) return 'archive';
+    if (/\.(mp4|mov|webm|avi|mpe?g|m4v)(?:[?#]|$)/i.test(it.fileName) || /^video\b/i.test(it.label)) return 'video';
+    if (/reporting summary/i.test(it.label)) return 'reporting';
+    if (/supplement(?:ary|al)? methods/i.test(it.label)) return 'methods';
+    return ['table','peer_review'].includes(it.roleHint) ? it.roleHint : 'supplement';
+  }
+  function prefer(selection,key) {
+    return selection[key] ?? !['archive','figure','video'].includes(key);
+  }
+  function selectMissing(items, matched, selection = loadPrefs().selection) {
+    const files = (matched?.files || []).filter(f => f.kind !== 'fulltext');
+    const names = new Set(files.map(f => String(f.title || '').toLowerCase()).filter(Boolean));
+    const keys = new Set(files.map(f => canonicalSuppKey(f.title || '',f.note || '')).filter(Boolean));
+    let autoCount = 0;
+    for (const it of items) {
+      const group = groupKey(it);
+      it.alreadyStored = group === 'fulltext' ? !!matched?.hasMainPdf :
+        names.has((it.fileName || '').toLowerCase()) || keys.has(canonicalSuppKey(it.url || it.fileName,it.label));
+      if (it.alreadyStored) it.checked = false;
+      else if (it.choice != null) it.checked = it.choice;
+      else {
+        it.checked = prefer(selection,group) && (group === 'fulltext' || autoCount < 12);
+        if (it.checked && group !== 'fulltext') autoCount++;
+      }
+    }
+  }
+
+  function rescan(reset = false) {
+    state.initializedGroups = false;
+    const prev = new Map(state.items.map(it=>[dedupeUrlKey(it.url || it.fileName),it]));
+    if (state.viewUrl && state.viewUrl !== barePageUrl(location.href)) reset = true;
+    const meta = !reset && state.meta?.manual ? state.meta : collectMetadata();
+    const items = scanCandidates(meta);
+    if (!reset) {
+      for (const it of items) {
+        const before = prev.get(dedupeUrlKey(it.url || it.fileName));
+        if (before) { it.choice = before.choice; it.note = before.note; }
+      }
+      items.push(...state.items.filter(it=>/^(custom|local)-/.test(it.id)));
+    }
+    state.meta = meta;
+    state.viewUrl = barePageUrl(location.href);
+    state.items = items;
+    if (reset) {
+      state.selectedLibrary = meta.originLibrary || '';
+      state.ocr = [];
+      state.folded.clear();
+      state.editIdentity = !!meta.needsIdentity;
+      state.statusText = '';
+      state.guideMode = '';
+    }
+    state.scanId = newRunId();
+    state.matched = null;
+    return refreshStatus();
+  }
+
+  function newRunId() {
+    return globalThis.crypto?.randomUUID?.() || Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
   }
 
   function mountUi(forceOpen) {
@@ -2109,258 +2143,285 @@
     }
     state.hiddenForPage = false;
     state.closeMenuOpen = false;
-    state.meta = collectMetadata();
-    state.items = scanCandidates();
-    saveRecentPaperCtx(state.meta, state.items.filter(x => x.kind === 'fulltext').map(x => x.url), state.selectedLibrary);
     if (forceOpen) state.open = true;
-    render();
-    refreshStatus();
+    if (!state.busy) rescan(true);
+    else render();
   }
 
-  async function refreshStatus(libOverride) {
+  // A query belongs to exactly one selection. Older responses cannot revive a stale target.
+  async function refreshStatus(libOverride = '', afterRun = false) {
+    if (state.busy && !afterRun) return;
+    const revision = ++state.revision;
+    const meta = state.meta;
+    const library = libOverride || state.selectedLibrary;
+    state.pending = true;
+    state.online = false;
+    state.matched = null;
+    if (!afterRun) { state.statusText = ''; state.guideMode = ''; }
+    render();
     try {
-      const s = await bridgeGetStatus(state.meta, libOverride || state.selectedLibrary);
-      state.online = true;
+      const s = await bridgeGetStatus(meta, library);
+      if (revision !== state.revision || state.meta !== meta) return;
       state.bridgeAlive = true;
       state.libraries = s.libraries || [];
-      state.selectedLibrary = libOverride || state.selectedLibrary || s.defaultLibrary || '';
-      state.matched = s.matched;
-      saveRecentPaperCtx(state.meta, state.items.filter(x => x.kind === 'fulltext').map(x => x.url), state.selectedLibrary);
-      const heldFiles = (state.matched && state.matched.files) || [];
-      const heldNames = new Set(heldFiles.map(f => String(f.title || '').toLowerCase()));
-      const heldSuppKeys = new Set(heldFiles.map(f => canonicalSuppKey(f.title || '', f.note || '')).filter(Boolean));
-      state.items.forEach(it => {
-        if (it.kind === 'fulltext') {
-          it.alreadyStored = !!(state.matched && state.matched.hasMainPdf);
-        } else {
-          const sk = canonicalSuppKey(it.url, it.label);
-          const fn = String(it.fileName || '').toLowerCase();
-          it.alreadyStored = (fn && heldNames.has(fn)) || (sk && heldSuppKeys.has(sk));
-        }
-        if (it.alreadyStored) it.checked = false;
-      });
-      state.statusText = '';
-      state.guideMode = '';
-    } catch (err) {
-      state.online = false;
-      state.guideMode = '';
-      if (err && err._bridgeOnline) {
-        state.bridgeAlive = true;
-        state.statusTone = 'err';
-        state.statusText = err.message;
-      } else {
-        state.bridgeAlive = false;
-        state.statusTone = 'warn';
-        state.statusText = '本地 wisp_bridge 未启动（双击 start-background.vbs 启动后再点刷新）';
+      state.bridgeVersion = s.bridgeVersion;
+      state.wispVersion = s.wispVersion;
+      const target = s.defaultLibrary;
+      if (!target || (library && target !== library)) throw new Error('请重新选择可用的目标库');
+      state.selectedLibrary = target;
+      if (meta.originPaper && meta.originLibrary === target && meta.originPaper !== s.matched?.id) {
+        throw new Error('此前关联的论文与查询结果不同，请重新确认论文。');
       }
+      state.matched = s.matched;
+      state.online = true;
+      saveRecentPaperCtx(meta, state.items, target, s.matched);
+      selectMissing(state.items,s.matched);
+      if (!state.initializedGroups || afterRun) {
+        for (const group of Object.keys(GROUPS)) {
+          const members = state.items.filter(it => groupKey(it) === group);
+          if (members.length && members.every(it => it.alreadyStored)) state.folded.add(group);
+          else state.folded.delete(group);
+        }
+        state.initializedGroups = true;
+      }
+      if (!afterRun && !state.items.some(it=>it.error)) {
+        const files = s.matched?.files || [];
+        state.ocr = files.filter(f=>f.textError || state.ocr.includes(f.title)).map(f=>f.title);
+      }
+    } catch (err) {
+      if (revision !== state.revision || state.meta !== meta) return;
+      state.online = false;
+      state.statusTone = 'err';
+      state.statusText = err.message || '请确认本地 wisp_bridge 已启动';
+      if (err?._bridgeOnline) state.bridgeAlive = true;
+    } finally {
+      if (revision === state.revision && state.meta === meta) { state.pending = false; render(); }
     }
-    render();
   }
 
-  async function runIngest() {
+  async function associatePaper(input) {
     if (state.busy) return;
-    if (state.matched && state.matched.inTrash) {
-      state.statusTone = 'err';
-      state.guideMode = '';
-      state.statusText = '该篇文献当前在 Wisp Study 回收站中，请先在客户端回收站恢复后再挂入文件。';
+    const value = input.trim();
+    const doi = extractDoiFromText(value);
+    const pmid = value.match(/^(?:PMID\s*:?\s*)?(\d{5,12})$/i)?.[1] || '';
+    const title = doi || pmid ? '' : value;
+    if (!doi && !pmid && (assetTitle(title) || /^https?:/i.test(title) || title.length < (/[\u4e00-\u9fff]/.test(title) ? 2 : 6))) {
+      state.statusTone = 'warn'; state.statusText = '请输入 DOI、PMID 或完整论文标题。'; render(); return;
+    }
+    const { pdfTab, attachment, fileRole, fileLabel } = state.meta;
+    state.meta = { doi, pmid, title, pdfTab, attachment, fileRole, fileLabel, manual: true,
+      url: doi ? doiToResolverUrl(doi) : pmid ? 'https://pubmed.ncbi.nlm.nih.gov/' + pmid + '/' : '' };
+    state.editIdentity = false;
+    state.initializedGroups = false;
+    state.scanId = newRunId();
+    state.ocr = [];
+    await refreshStatus();
+    if (state.matched && state.meta.manual) {
+      state.meta.title = state.matched.title;
+      state.meta.doi ||= state.matched.doi || '';
+      state.meta.pmid ||= state.matched.pmid || '';
       render();
-      return;
     }
-    const chosen = state.items.filter(x => x.checked);
-    if (chosen.length === 0 && state.matched) {
-      state.statusTone = 'warn';
-      state.guideMode = '';
-      state.statusText = '文献条目已在库中；请至少勾选一个要追加的附件，或在下方粘贴链接 / 拖入本地文件。';
-      render();
-      return;
+  }
+
+  function formatSize(bytes) {
+    return bytes < 1024 ? bytes + ' B' : bytes < 1048576 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1048576).toFixed(1) + ' MB';
+  }
+
+  function estimateBytes(it) {
+    if (it.localBytes) return it.localBytes.length;
+    const match = it.label.match(/(\d+(?:\.\d+)?)\s*([kmg])i?b\b/i);
+    return match ? Math.ceil(Number(match[1]) * (1024 ** ('kmg'.indexOf(match[2].toLowerCase()) + 1))) : 0;
+  }
+
+  function showProgress(job) {
+    const el = hostEl?._shadow?.getElementById('wisp-progress');
+    if (!el || !job.controller) return;
+    const elapsed = Math.floor((Date.now()-job.startedFile)/1000);
+    el.textContent = `${formatSize(job.loaded)}${job.total ? ' / ' + formatSize(job.total) : ''} · 已等待 ${elapsed} 秒`;
+  }
+
+  function stopDownload(cancelAll) {
+    const job = state.run;
+    if (!job) return;
+    if (cancelAll) job.cancelled = true;
+    job.controller?.abort(stopError(cancelAll?'cancelled':'skipped',cancelAll?'已取消':'手动跳过'));
+  }
+
+  async function downloadFile(job, it) {
+    if (it.localBytes) {
+      const bytes = it.localBytes;
+      checkLength(bytes.length);
+      return { bytes, finalUrl:it.url || job.paper.url,
+        trace:{ok:true, via:it.viaHint || 'local-file', sizeBytes:bytes.length, retries:0, elapsedMs:0} };
     }
-    state.busy = true;
-    state.statusTone = 'muted';
-    state.guideMode = '';
-    const filesPayload = [];
-    const clientTraces = [];
-    const localErrors = [];
-    const interstitialHosts = new Set();
-    let interstitialBlockedCount = 0;
-    let interstitialHostSample = '';
-    let hitCloudflareBlock = false;
-
-    let prevBytesLen = 0;
-    if (isWechatArticlePage()) {
-      const freshBundle = collectWechatMetadataAndContent();
-      cachedWechatBundle = freshBundle;
-      state.meta = freshBundle.meta;
-      const mdItem = chosen.find(x => x.id === 'wechat-md');
-      if (mdItem) {
-        mdItem.localBytes = new TextEncoder().encode(freshBundle.fullMarkdown);
-      }
-    }
-    for (let i = 0; i < chosen.length; i++) {
-      const it = chosen[i];
-      if (it.localBytes && it.localBytes.length) {
-        const bytes = it.localBytes;
-        const itemOrigin = it.url || location.href;
-        const trace = {
-          ok: true,
-          label: it.label,
-          requestedUrl: itemOrigin,
-          finalUrl: itemOrigin,
-          via: it.viaHint || 'local-file',
-          httpStatus: 200,
-          contentType: it.contentTypeHint || 'application/octet-stream',
-          sizeBytes: bytes.length,
-          headPreview: previewHead(bytes),
-          retries: 0,
-          elapsedMs: 0
-        };
-        clientTraces.push(trace);
-        filesPayload.push({
-          url: itemOrigin,
-          fileName: it.fileName || 'attachment',
-          kind: it.kind,
-          roleHint: it.roleHint,
-          linkText: it.note ? '' : (it.label || it.fileName),
-          note: it.note || '',
-          dataBase64: bytesToBase64(bytes),
-          trace
-        });
-        continue;
-      }
-
-      if (i > 0 && prevBytesLen > 0) await sleep(prevBytesLen > 5 * 1024 * 1024 ? 1500 : 900);
-      state.statusText = `正在拉取 (${i + 1}/${chosen.length})：${it.label}…`;
-      render();
-      try {
-        const { bytes, finalUrl, trace } = await fetchItemWithFallbacks(
-          it,
-          note => {
-            state.statusText = `(${i + 1}/${chosen.length}) ${it.label}：${note}`;
-            render();
-          },
-          interstitialHosts
-        );
-        prevBytesLen = bytes.length;
-        trace.label = it.label;
-        clientTraces.push(trace);
-        filesPayload.push({
-          url: finalUrl || it.url,
-          fileName: guessFileName(finalUrl || it.url, it.fileName || it.label),
-          kind: it.kind,
-          roleHint: it.roleHint,
-          linkText: it.label,
-          note: it.note || '',
-          dataBase64: bytesToBase64(bytes),
-          trace
-        });
-      } catch (err) {
-        prevBytesLen = 0;
-        const extra = (err && err._trace) || {};
-        if ((err && err._kind === 'challenge_html') || (extra.httpStatus === 403 && /just a moment|cloudflare|challenge/i.test(extra.headPreview || ''))) {
-          hitCloudflareBlock = true;
-        }
-        clientTraces.push({
-          ok: false,
-          label: it.label,
-          requestedUrl: extra.requestedUrl || it.url,
-          finalUrl: extra.finalUrl || '',
-          via: extra.via || 'unknown',
-          windowFetchError: extra.windowFetchError || undefined,
-          httpStatus: extra.httpStatus || 0,
-          contentType: extra.contentType || '',
-          sizeBytes: extra.sizeBytes || 0,
-          headPreview: extra.headPreview || '',
-          retries: extra.retries || 0,
-          elapsedMs: extra.elapsedMs || 0,
-          error: err.message || String(err)
-        });
-        if (err && err._kind === 'download_interstitial') {
-          interstitialBlockedCount++;
-          if (!interstitialHostSample) {
-            try { interstitialHostSample = err._host || new URL(it.url, location.href).hostname; } catch {}
-          }
-        } else {
-          localErrors.push(`${it.label}：${err.message || String(err)}`);
-        }
-      }
-    }
-
-    const cfTip = hitCloudflareBlock
-      ? '；若站点 Cloudflare 拦截后台拉取，可点页面 PDF 打开后复制地址栏链接点「+正文」，或直接将已下载文件拖入本面板 / 点「📂」'
-      : '';
-
-    const canUpsertPaper = !!(
-      state.matched
-      || (state.meta && (state.meta.doi || state.meta.pmid || (state.meta.title && state.meta.title.trim())))
-    );
-
-    if (filesPayload.length === 0 && chosen.length > 0 && !canUpsertPaper) {
-      const failReasons = [];
-      if (interstitialBlockedCount > 0) {
-        failReasons.push(`${interstitialBlockedCount} 个文件因 ${interstitialHostSample || '站点'} 返回「Preparing to download」下载准备页未能拉取`);
-      }
-      failReasons.push(...localErrors);
-      await bridgePostLog({
-        event: 'ingest_all_fetch_failed',
-        pageUrl: location.href,
-        paperTitle: state.meta ? state.meta.title : '',
-        doi: state.meta ? state.meta.doi : '',
-        summary: failReasons.join('；'),
-        clientTraces
-      });
-      state.busy = false;
-      state.statusTone = 'err';
-      state.guideMode = interstitialBlockedCount > 0 ? 'interstitial' : '';
-      state.statusText = `文献条目：未新建（未识别页面元数据） · 附件：保存 0 个，未保存 ${chosen.length} 个（${failReasons.join('；')}）${cfTip}`;
-      render();
-      return;
-    }
-
-    state.statusText = '正在写入本地 Wisp Study 文献库…';
+    const controller = job.controller = new AbortController();
+    job.startedFile = Date.now();
+    job.loaded = 0;
+    job.total = estimateBytes(it);
+    const timer = setTimeout(()=>controller.abort(stopError('timeout','下载超时，请重试或选择已下载文件')), DOWNLOAD_TIMEOUT);
+    const tick = setInterval(()=>showProgress(job), 500);
     render();
     try {
-      const res = await bridgePostIngest({
-        libraryId: state.selectedLibrary,
-        paperId: state.matched ? state.matched.id : '',
-        lookupMetadata: !(state.meta && state.meta.isWechat),
-        paper: state.meta,
-        files: filesPayload,
-        clientTraces
-      });
-      const savedN = (res.saved || []).length;
-      const skipN = (res.skipped || []).length;
-      const backendFails = (res.failed || []).map(f => `${f.fileName || f.url}：${f.reason}`);
-      const totalFailCount = interstitialBlockedCount + localErrors.length + backendFails.length;
-      const entryAction = res.paperAdded ? '已新建入库' : '已在库中';
-      const inboxNote = res.inInbox ? '（保留在「筛选」队列）' : '';
-
-      state.busy = false;
-      await refreshStatus(state.selectedLibrary);
-
-      if (chosen.length === 0) {
-        state.statusTone = 'ok';
-        state.guideMode = '';
-        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：本页未勾选文件。`;
-      } else if (totalFailCount === 0) {
-        state.statusTone = 'ok';
-        state.guideMode = '';
-        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：新增 ${savedN} 个${skipN ? `，已存在跳过 ${skipN} 个` : ''}。切回 Wisp Study 窗口即自动刷新显示。`;
-      } else {
-        const failParts = [];
-        if (interstitialBlockedCount > 0) {
-          failParts.push(`${interstitialBlockedCount} 个文件因 ${interstitialHostSample || '站点'} 返回「Preparing to download」下载准备页未能直接拉取`);
+      const result = await fetchItemWithFallbacks(it, note=>{
+        state.statusText = note;
+        render();
+      },job.interstitials, {
+        signal: controller.signal,
+        progress(loaded,total) {
+          job.loaded = loaded;
+          job.total = total || job.total;
+          if (loaded > MAX_RAW_BYTES) controller.abort(stopError('too_large','文件过大，请单独在 Wisp 导入'));
         }
-        failParts.push(...localErrors, ...backendFails);
-        state.statusTone = 'warn';
-        state.guideMode = interstitialBlockedCount > 0 ? 'interstitial' : '';
-        state.statusText = `文献条目：${entryAction}「${res.libraryName}」${inboxNote} · 附件：保存 ${savedN} 个${skipN ? `，跳过 ${skipN} 个` : ''}，未保存 ${totalFailCount} 个（${failParts.join('；')}）${cfTip}`;
-      }
-    } catch (err) {
-      state.busy = false;
-      state.statusTone = 'err';
-      state.guideMode = '';
-      state.statusText = err.message;
+      });
+      controller.signal.throwIfAborted();
+      result.trace.elapsedMs = Math.max(1, Date.now() - job.startedFile);
+      return result;
+    } finally {
+      clearTimeout(timer); clearInterval(tick); job.controller = null;
     }
+  }
+
+  function taskDiagnostics(job, stage) {
+    return {
+      runId:job.id, scriptVersion:SCRIPT_VERSION, stage, batch:job.batch,
+      candidateCount:job.count, selectedCount:job.chosen.length, matchedBy:job.matchedBy,
+      hasMain:job.hasMain, missingCount:job.remaining.size, sourcePageUrl:job.page,
+      elapsedMs:Date.now()-job.started
+    };
+  }
+
+  function taskEvent(job, event, extra = {}) {
+    return bridgePostLog({
+      event, ...taskDiagnostics(job,event), pageUrl:job.paper.url || job.page, paperTitle:job.paper.title,
+      libraryId:job.libraryId, libraryName:job.libraryName, paperId:job.paperId, doi:job.paper.doi, pmid:job.paper.pmid,
+      wispVersion:job.wispVersion, ...extra
+    });
+  }
+
+  async function commitBatch(job) {
+    if (job.cancelled) return;
+    state.statusText = `正在写入「${job.libraryName}」 · 第 ${++job.batch} 批`;
     render();
+    const res = await bridgePostIngest({
+      libraryId:job.libraryId, paperId:job.paperId, lookupMetadata:!job.paper.isWechat,
+      paper:job.paper, files:job.files, clientTraces:job.traces, diagnostics:taskDiagnostics(job,'ingest')
+    });
+    if (res.libraryId !== job.libraryId || !res.paperId || (job.paperId && res.paperId !== job.paperId)) {
+      throw new Error('接收端返回的目标与预期不同，已停止后续提交，请核对文献库。');
+    }
+    job.paperId = res.paperId;
+    job.added ||= res.paperAdded;
+    job.inbox ||= res.inInbox;
+    job.saved.push(...res.saved);
+    job.skipped += res.skipped.length;
+    job.hasMain ||= [...res.saved,...res.skipped].some(f=>f.kind === 'fulltext');
+    const unconfirmed = res.saved.length + res.skipped.length + res.failed.length !== job.files.length;
+    for (const [idx,file] of job.files.entries()) {
+      const it = job.pendingItems[idx];
+      const err = res.failed.find(f=>f.url === file.url || f.fileName === file.fileName);
+      if (err || unconfirmed) {
+        job.failures.set(it.id, err?.reason || '接收端未确认文件，请刷新核对');
+      } else {
+        job.remaining.delete(it.id);
+        job.failures.delete(it.id);
+      }
+    }
+    job.pendingItems=[]; job.files=[]; job.traces=[]; job.bytes=0;
+  }
+
+  async function runIngest(retryId = '') {
+    if (state.busy || state.pending || !state.online || !state.selectedLibrary) return;
+    const warn = text => { state.statusTone='warn'; state.statusText=text; render(); };
+    if (state.meta.needsIdentity) return warn('请先关联论文。');
+    if (state.viewUrl && barePageUrl(location.href) !== state.viewUrl) return warn('当前页面已变化，请重新扫描。');
+    if (state.matched?.inTrash) return warn('该篇在回收站中，请先在 Wisp Study 恢复。');
+    if (isWechatArticlePage() && !state.meta.manual) {
+      const bundle = collectWechatMetadataAndContent();
+      if (bundle.meta.url !== state.meta.url) return warn('页面已经变化，请重新扫描。');
+      state.meta = bundle.meta;
+      const article = state.items.find(it=>it.id==='wechat-md');
+      if (article) article.localBytes = new TextEncoder().encode(bundle.fullMarkdown);
+    }
+    const chosen = state.items.filter(it=>retryId ? it.id===retryId && !it.alreadyStored : it.checked).map(it=>({...it, fallbackUrls:[...(it.fallbackUrls||[])]}));
+    if (!chosen.length && (state.matched || retryId)) return warn('请选择尚未保存的文件。');
+    const libraryId=state.selectedLibrary;
+    const job = state.run = {
+      id:state.scanId || newRunId(), page:location.href, started:Date.now(), paper:{...state.meta}, chosen, libraryId,
+      libraryName:state.libraries.find(l=>l.id===libraryId)?.name || '目标库',
+      paperId:state.matched?.id || '', matchedBy:state.matched?.matchedBy || '', hasMain:!!state.matched?.hasMainPdf,
+      count:state.items.length, wispVersion:state.wispVersion, controller:null, interstitials:new Set(),
+      failures:new Map(), remaining:new Set(chosen.map(it=>it.id)), pendingItems:[], saved:[], skipped:0,
+      files:[], traces:[], bytes:0, batch:0
+    };
+    state.scanId=newRunId();
+    ++state.revision;
+    state.busy=true;
+    state.statusTone='muted'; state.statusText=`准备写入「${job.libraryName}」`;
+    state.guideMode='';
+    render();
+    try {
+      await taskEvent(job,'run_start');
+      let prev=0;
+      for (const [idx,it] of chosen.entries()) {
+        if (job.cancelled) break;
+        if (prev && !it.localBytes) await sleep(prev>5*1048576?1500:900);
+        if (job.cancelled) break;
+        state.statusText=`(${idx+1}/${chosen.length}) ${it.label}`;
+        const started = Date.now();
+        let fetched;
+        try {
+          fetched = await downloadFile(job,it);
+        } catch (err) {
+          prev=0;
+          const failed = { ...err._trace, ok:false, label:it.label, roleHint:it.roleHint,
+            requestedUrl:err._trace?.requestedUrl || it.url,
+            errorKind:err._shortCircuited?'skipped_host':err._kind || 'network',
+            elapsedMs:err._shortCircuited?0:Math.max(1,Date.now()-started),error:err.message };
+          job.traces.push(failed);
+          job.failures.set(it.id,err.message);
+          if (err._kind==='download_interstitial') state.guideMode='interstitial';
+          continue;
+        }
+        const {bytes,finalUrl,trace} = fetched;
+        if (job.cancelled) break;
+        if (job.files.length && job.bytes + bytes.length > BATCH_BYTES) await commitBatch(job);
+        if (job.cancelled) break;
+        prev = it.localBytes ? 0 : bytes.length;
+        job.traces.push({...trace,label:it.label,roleHint:it.roleHint});
+        job.files.push({
+          url:finalUrl || it.url, fileName:it.localBytes ? it.fileName : guessFileName(finalUrl || it.url,it.fileName || it.label),
+          kind:it.kind, roleHint:it.roleHint, linkText:it.label, note:it.note || '', dataBase64:bytesToBase64(bytes)
+        });
+        job.pendingItems.push(it);
+        job.bytes+=bytes.length;
+        if (job.bytes >= BATCH_BYTES || job.files.length >= 6 || it.kind==='fulltext') await commitBatch(job);
+      }
+      if (!job.cancelled && (job.files.length || job.traces.length || !job.batch)) await commitBatch(job);
+      if (job.cancelled) await taskEvent(job,'cancelled',{clientTraces:job.traces.filter(t=>!t.ok)});
+      else await taskEvent(job,'run_end');
+    } catch (err) {
+      job.error = err.message || '写入中断';
+      if (!err.logged) await taskEvent(job,'ingest_error',{error:job.error,clientTraces:job.traces});
+      for (const it of job.pendingItems) job.failures.set(it.id, '写入未确认，请先核对库中的文件');
+    } finally {
+      state.ocr = [...new Set([...state.ocr,...job.saved.filter(f=>f.textError).map(f=>f.fileName)])];
+      for (const it of state.items) {
+        if (!chosen.some(c=>c.id===it.id)) continue;
+        it.error = job.failures.get(it.id) || '';
+        if (!job.remaining.has(it.id)) it.choice=false;
+      }
+      const moved = barePageUrl(location.href)!==barePageUrl(job.page);
+      if (!moved) await refreshStatus(job.libraryId,true);
+      state.busy=false;
+      state.run=null;
+      const msg = job.cancelled?'已取消，已提交的批次保留':job.error || (job.added?'已新建入库':'已在库中');
+      const pages = job.saved.find(f=>f.kind==='fulltext')?.pages;
+      state.statusTone = job.error?'err':job.cancelled||job.remaining.size||state.ocr.length||!state.online?'warn':'ok';
+      state.statusText=`${msg} · ${job.libraryName}${job.inbox?'（筛选）':''} · 新增 ${job.saved.length}，已存 ${job.skipped}，未完成 ${job.remaining.size}${pages?' · 正文 '+pages+' 页':''}${state.online?'':' · 请刷新核对状态'}`;
+      if (moved && hostEl && isScholarlyPage() && shouldAutoMount()) rescan(true);
+      else render();
+    }
   }
 
   function addCustomUrl(rawText, asKind) {
@@ -2368,18 +2429,19 @@
     if (!urls.length) return false;
     if (asKind === 'fulltext') {
       state.items.forEach(x => {
-        if (x.kind === 'fulltext') x.checked = false;
+        if (x.kind === 'fulltext') x.choice = x.checked = false;
       });
     }
     for (const u of urls) {
-      const role = asKind === 'fulltext' ? 'fulltext' : classifyLink(u, '', '');
+      const role = asKind === 'fulltext' && !isSupplementUrl(u) ? 'fulltext' : classifyLink(u, '', '');
       state.items.push({
+        choice: true,
         id: `custom-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         url: normalizeWileyPdf(u),
         fallbackUrls: [],
         fileName: guessFileName(u, ''),
         label: guessFileName(u, u),
-        kind: asKind === 'fulltext' ? 'fulltext' : 'supplement',
+        kind: role === 'fulltext' ? 'fulltext' : 'supplement',
         roleHint: role,
         note: '',
         checked: true
@@ -2395,8 +2457,11 @@
     let assignedMain = !!(state.matched && state.matched.hasMainPdf)
       || state.items.some(x => x.kind === 'fulltext' && x.localBytes && x.checked && x.roleHint !== 'wechat_article');
 
+    const previous = state.items;
     for (const f of files) {
+      if (f.size > MAX_RAW_BYTES) { state.statusTone='warn'; state.statusText='单个文件超过 144 MiB，请在 Wisp 中单独导入。'; return true; }
       const buf = await f.arrayBuffer();
+      if (state.items !== previous || state.busy) return false;
       const bytes = new Uint8Array(buf);
       const role = classifyLink(f.name, f.name, '');
       const looksSuppName = /(supp|mmc\d|moesm|table|appendix|peer|review)/i.test(f.name);
@@ -2407,11 +2472,12 @@
           if (x.roleHint === 'wechat_article' && /\.pdf$/i.test(f.name)) {
             x.kind = 'supplement';
           } else if (x.kind === 'fulltext' && !x.localBytes) {
-            x.checked = false;
+            x.choice = x.checked = false;
           }
         });
       }
       state.items.push({
+        choice: true,
         id: `local-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         url: '',
         fallbackUrls: [],
@@ -2430,6 +2496,51 @@
     return true;
   }
 
+  function itemMarkup(it,idx) {
+    const disabled = state.busy || state.pending || it.alreadyStored;
+    const isMain = it.kind==='fulltext';
+    const canOpen=/^https?:\/\//i.test(it.url);
+    return `<div class="item">
+      <label class="item-top">
+        <input type="checkbox" class="wisp-chk" data-idx="${idx}" ${it.checked?'checked':''} ${disabled?'disabled':''}>
+        <span class="item-label" title="${escapeAttr(it.label+'\n'+it.fileName)}">${escapeHtml(it.label)}</span>
+        ${it.alreadyStored?'<span class="stored">✓ 已存</span>':''}
+      </label>
+      ${!isMain && it.checked?`<input class="note-in wisp-note" type="text" data-idx="${idx}" value="${escapeAttr(it.note)}" placeholder="备注 · 默认使用原文说明" ${disabled?'disabled':''}>`:''}
+      ${it.error&&!it.alreadyStored?`<div class="problem">${escapeHtml(it.error)}
+        <div class="actions"><button class="link-btn retry" data-idx="${idx}">仅重试此文件</button>
+          ${canOpen?`<a class="link-btn" href="${escapeAttr(it.url)}" target="_blank" rel="noopener noreferrer">打开${isMain?'正文':'附件'}</a>`:''}
+          <button class="link-btn local-repair" data-idx="${idx}">选本地文件</button>
+          <button class="link-btn link-repair" data-idx="${idx}">粘贴链接</button>
+        </div></div>`:''}
+    </div>`;
+  }
+
+  function groupedItems() {
+    return Object.entries(GROUPS).map(([key,name])=>{
+      const items=state.items.filter(it=>groupKey(it)===key);
+      if (!items.length) return '';
+      const held=items.filter(it=>it.alreadyStored).length;
+      const selected=items.filter(it=>it.checked).length;
+      const bytes=items.reduce((sum,it)=>sum+estimateBytes(it),0);
+      const collapsed=state.folded.has(key);
+      return `<section><div class="group-head">
+        <button class="group-toggle" data-key="${key}">${collapsed?'▸':'▾'} ${name}　${held}/${items.length} 已存 ${bytes?' · 约 '+formatSize(bytes):''}</button>
+        ${held<items.length?`<button class="link-btn group-select" data-key="${key}">${selected===items.length-held?'取消':'选缺失'}</button>`:''}
+      </div>${collapsed?'':items.map(it=>itemMarkup(it,state.items.indexOf(it))).join('')}</section>`;
+    }).join('');
+  }
+
+  function selectionMarkup(prefs) {
+    return `<div class="actions">
+      <button class="link-btn" id="select-missing">仅选缺失</button>
+      <button class="link-btn" id="select-none">全不选</button>
+      <button class="link-btn" id="expand-all">全部展开</button>
+      <button class="link-btn" id="select-prefs">${state.showPrefs?'收起偏好':'选择偏好'}</button>
+    </div>${state.showPrefs?`<div class="selection-prefs">${Object.entries(GROUPS).map(([key,name])=>`<label><input type="checkbox" class="select-pref" data-key="${key}" ${prefer(prefs.selection,key)?'checked':''}>${name}</label>`).join('')}
+    <small>自动勾选前 12 份缺失附件，保留手动选择。</small></div>`:''}`;
+  }
+
   function render() {
     const shadow = hostEl && hostEl._shadow;
     if (!shadow) return;
@@ -2446,6 +2557,11 @@
     const meta = state.meta || {};
     const checkedCount = state.items.filter(x => x.checked).length;
     const totalCount = state.items.length;
+    const storedCount = state.items.filter(it=>it.alreadyStored).length;
+    const oldListScroll = shadow.querySelector('.list')?.scrollTop || 0;
+    const oldScroll = shadow.querySelector('.body')?.scrollTop || 0;
+    const customDraft = shadow.getElementById('wisp-custom-url')?.value || '';
+    const identityDraft = shadow.getElementById('identity-value')?.value || '';
     let tipSummary = `识别到 ${totalCount} 个可抓文件`;
     if (state.online && state.matched) {
       const heldTag = state.matched.hasMainPdf
@@ -2476,7 +2592,7 @@
         .mini-dot { position: absolute; left: 3px; top: 3px; width: 8px; height: 8px; border-radius: 50%; background: ${dotColor}; border: 1.5px solid #faf9f6; }
         .mini-count { position: absolute; right: -4px; top: -5px; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 999px; background: #1d6b46; color: #fff; font-size: 10px; font-weight: 600; display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 4px rgba(0,0,0,0.18); }
         .dot { width: 8px; height: 8px; border-radius: 50%; background: ${dotColor}; flex: none; }
-        .card { width: 320px; max-height: min(520px, 74vh); display: flex; flex-direction: column; background: #faf9f6; border: 1px solid #d6d3cd; border-radius: 11px; box-shadow: 0 10px 30px rgba(0,0,0,0.16); overflow: hidden; }
+        .card { width: min(366px, calc(100vw - 26px)); max-height: min(680px, 88vh); display: flex; flex-direction: column; background: #faf9f6; border: 1px solid #d6d3cd; border-radius: 11px; box-shadow: 0 10px 30px rgba(0,0,0,0.16); overflow: hidden; }
         .head { display: flex; align-items: center; justify-content: space-between; padding: 8px 10px; border-bottom: 1px solid #e7e5e0; background: #f4f2ed; cursor: grab; user-select: none; touch-action: none; }
         .head:active { cursor: grabbing; }
         .head-title { font-weight: 600; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
@@ -2498,8 +2614,21 @@
         .pub-link:hover { text-decoration: underline; color: #165437; }
         .fold-bar { display: flex; align-items: center; justify-content: space-between; font-size: 11.5px; color: #57534e; cursor: pointer; user-select: none; padding: 2px 1px; }
         .fold-bar:hover { color: #1c1917; }
-        .list { display: flex; flex-direction: column; gap: 5px; max-height: 175px; overflow-y: auto; padding-right: 2px; }
-        .item { display: flex; flex-direction: column; gap: 3px; padding: 5px 7px; border: 1px solid #e7e5e0; border-radius: 7px; background: #fff; }
+        .body > * { flex-shrink: 0; }
+        .group-head, .actions { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+        .group-head { padding:3px 0; }
+        .group-toggle { border:none; padding:3px 0; background:none; color:#315446; font-weight:600; cursor:pointer; font-size:11.5px; }
+        .stored { color:#1d6b46; font-size:11px; }
+        .problem { font-size:11px; color:#934609; background:#fff7df; padding:6px; border-radius:6px; overflow-wrap:anywhere; }
+        .problem .actions { margin-top:5px; }
+        .selection-prefs { display:grid; grid-template-columns:repeat(3,1fr); gap:5px; font-size:11px; }
+        .selection-prefs label { display:flex; align-items:center; }
+        .selection-prefs small { grid-column:1/-1; color:#78716c; }
+        .completion { border:none; width:100%; height:5px; accent-color:#1d6b46; display:block; }
+        .body input[type=checkbox] { accent-color:#1d6b46; }
+        .body button:disabled { opacity:.6; cursor:default; }
+        .list { display: flex; flex-direction: column; gap: 5px; max-height: 245px; overflow-y: auto; padding-right: 2px; }
+        .item { margin-bottom:3px; display: flex; flex-direction: column; gap: 3px; padding: 5px 7px; border: 1px solid #e7e5e0; border-radius: 7px; background: #fff; }
         .item-top { display: flex; align-items: center; gap: 6px; cursor: pointer; }
         .item-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
         .badge { flex: none; padding: 1px 5px; border-radius: 4px; font-size: 10.5px; font-weight: 500; }
@@ -2633,14 +2762,15 @@
               ` : ''}
               <div class="row">
                 <span style="color:#57534e;flex:none;">目标库</span>
-                <select id="wisp-lib" ${!state.libraries.length ? 'disabled' : ''}>
+                <select id="wisp-lib" ${state.busy || !state.libraries.length ? 'disabled' : ''}>
                   ${state.libraries.length
                     ? state.libraries.map(l => `<option value="${escapeAttr(l.id)}" ${l.id === state.selectedLibrary ? 'selected' : ''}>${escapeHtml(l.name)} (${l.papers}篇)${l.active ? ' · 当前' : ''}</option>`).join('')
                     : `<option value="">${state.bridgeAlive ? '等待连接 Wisp Study (wisp)' : '未连接到 wisp_bridge'}</option>`}
                 </select>
               </div>
+              ${state.bridgeVersion && state.bridgeVersion!==SCRIPT_VERSION ? `<div class="problem">版本不一致 · 脚本 ${SCRIPT_VERSION} / 接收端 ${escapeHtml(state.bridgeVersion)}　<a href="${BRIDGE_BASE}/wisp-study-bridge.user.js" target="_blank" rel="noopener">检查脚本</a></div>`:''}
               <div class="meta-box">
-                <div class="meta-title">${escapeHtml(meta.title || '（未识别标题）')}</div>
+                <div class="meta-title">${escapeHtml(meta.title || state.matched?.title || meta.doi || (meta.pmid && 'PMID '+meta.pmid) || '请先关联原论文')}</div>
                 <div style="margin-top:2px;color:#78716c;">
                   ${meta.isWechat
                     ? `${escapeHtml(meta.accountName ? `公众号：${meta.accountName}` : '微信公众号')}${meta.publishDate ? ` · ${escapeHtml(meta.publishDate.slice(0, 10))}` : ''}`
@@ -2651,8 +2781,15 @@
                         : state.matched.inInbox
                           ? `<span style="color:#b45309;font-weight:500;">已在「筛选」中（${(state.matched.files || []).length} 个文件）</span>`
                           : `<span style="color:#1d6b46;font-weight:500;">已在库中（${(state.matched.files || []).length} 个文件）</span>`)
-                    : '<span>库中尚无，将新建</span>'}
+                    : state.pending ? '正在查询…' : meta.needsIdentity ? '等待关联' : state.online ? '库中未匹配，将新建' : '未确认'}
+                  ${!meta.isWechat?'<button class="link-btn" id="edit-identity">关联论文</button>':''}
                 </div>
+                ${state.editIdentity?`<div class="row" style="margin:6px 0">
+                  <input type="text" id="identity-value" placeholder="DOI / PMID / 完整论文标题">
+                  <button id="identity-submit" class="btn">查询</button></div>
+                  <div>可关联已有论文。若未匹配，请确认标识后再新建。</div>`:''}
+                ${meta.pdfTab?`<div class="row" style="margin-top:4px">当前 PDF
+                  <select id="pdf-role"><option value="fulltext" ${meta.attachment?'':'selected'}>论文正文</option><option value="supplement" ${meta.attachment?'selected':''}>补充材料</option></select></div>`:''}
                 ${meta.publisherUrl ? `
                   <div style="margin-top:4px;">
                     <a class="pub-link" href="${escapeAttr(meta.publisherUrl)}" target="_blank" rel="noopener noreferrer" title="在新标签页打开出版社原始正文页以直接拉取全文与补充材料">
@@ -2675,29 +2812,17 @@
                   </div>
                 ` : ''}
               </div>
+              ${state.busy?`<div class="guide-box">目标库 · ${escapeHtml(state.run?.libraryName || '')}
+                <div id="wisp-progress"></div><div class="actions">
+                ${state.run?.controller?'<button class="link-btn" id="skip-file">跳过当前文件</button>':''}
+                <button class="link-btn" id="cancel-run">停止后续下载</button></div></div>`:''}
+              ${totalCount?`<progress class="completion" max="${totalCount}" value="${storedCount}"></progress>`:''}
               <div class="fold-bar" id="wisp-fold-list">
-                <span>${state.listFolded ? '▸' : '▾'} 候选文件（已选 ${checkedCount} / 共 ${totalCount}）</span>
-                <span style="font-size:11px;color:#78716c;">${state.listFolded ? '展开' : '折叠列表'}</span>
+                <span>${state.listFolded?'▸':'▾'} 已存 ${storedCount}/${totalCount} · 已选 ${checkedCount}</span>
+                <span>${state.listFolded?'展开候选':'收起候选'}</span>
               </div>
-              ${!state.listFolded ? `
-                <div class="list">
-                  ${state.items.length === 0 ? `<div style="color:#78716c;font-size:11.5px;padding:3px 2px;">${meta.publisherUrl ? '当前页未直接露出文件直链，可点上方「↗ 出版社正文页」前往期刊页导入，或将链接粘贴 / 文件拖入下方：' : '未直接露出下载链接，可将 PDF / 补充表 / 审稿意见链接粘贴或拖入下方：'}</div>` : ''}
-                  ${state.items.map((it, idx) => {
-                    const b = roleBadge(it);
-                    return `
-                      <div class="item">
-                        <label class="item-top">
-                          <input type="checkbox" data-idx="${idx}" class="wisp-chk" ${it.checked ? 'checked' : ''} />
-                          <span class="badge" style="background:${b.bg};color:${b.fg};">${b.text}</span>
-                          <span class="item-label" title="${escapeAttr(it.label + '\n' + it.url)}">${escapeHtml(it.label)}</span>
-                          ${it.alreadyStored ? `<span style="flex:none;font-size:10.5px;color:#1d6b46;font-weight:600;">✓已存</span>` : ''}
-                        </label>
-                        ${it.kind === 'supplement' && it.checked ? `<input type="text" class="note-in wisp-note" data-idx="${idx}" value="${escapeAttr(it.note)}" placeholder="备注（留空自动标为「${b.text} · 来源」）" />` : ''}
-                      </div>
-                    `;
-                  }).join('')}
-                </div>
-              ` : ''}
+              ${state.listFolded?'':`${selectionMarkup(prefs)}
+                <div class="list">${totalCount?groupedItems():'当前页面未发现直链，可粘贴链接或拖入已下载文件。'}</div>`}
               <div class="add-box">
                 <input type="text" id="wisp-custom-url" placeholder="粘贴链接，或将已下载文件拖入面板…" />
                 <button class="btn" id="wisp-add-att" title="作为补充材料/同行评议加入">+附件</button>
@@ -2705,7 +2830,10 @@
                 <button class="btn" id="wisp-pick-file" title="选择本机已下载的 PDF / 补充表直接入库">📂</button>
                 <input type="file" id="wisp-file-input" multiple accept=".pdf,.xlsx,.xlsm,.csv,.tsv,.docx,.pptx,.zip,.gz,.txt,.md,.png,.jpg,.jpeg,.gif,.tif,.tiff,.webp" style="display:none;" />
               </div>
-              ${state.statusText ? `<div class="status">${escapeHtml(state.statusText)}</div>` : ''}
+              ${state.ocr.length ? `<div class="problem">已保存，文字提取异常 · 待 OCR 或核查
+                ${state.ocr.map(x=>`<div>${escapeHtml(x)}</div>`).join('')}
+                <button class="link-btn" id="copy-ocr">复制待 OCR 清单</button></div>` : ''}
+              ${state.statusText ? `<div class="status" role="status">${escapeHtml(state.statusText)}</div>` : ''}
               ${state.guideMode === 'interstitial' ? `
                 <div class="guide-box">
                   <div>${meta.publisherUrl ? '该站点的文件下载需顶层浏览器验证才放行。建议在新标签页打开出版社正文页一键补齐附件，或在网页手动下载后拖入本面板（右上角 📋 可查看诊断日志）：' : '该站点的文件下载需顶层浏览器验证才放行。请在网页手动点击下载文件后直接拖入本面板或点「📂」入库（右上角 📋 可查看诊断日志）。'}</div>
@@ -2716,8 +2844,8 @@
                   ` : ''}
                 </div>
               ` : ''}
-              <button class="btn btn-primary" id="wisp-send" ${state.busy || !state.online ? 'disabled' : ''}>
-                ${state.busy ? '正在拉取并写入…' : `一键送入 Wisp Study (${checkedCount})`}
+              <button class="btn btn-primary" id="wisp-send" ${state.busy || state.pending || !state.online || meta.needsIdentity || !state.selectedLibrary || state.matched?.inTrash || (state.matched && !checkedCount) ? 'disabled' : ''}>
+                ${state.busy ? '正在拉取并写入…' : meta.needsIdentity?'请先关联原论文':state.matched ? checkedCount ? `补齐所选文件 (${checkedCount})` : '暂无已选缺失文件' : checkedCount?`一键送入 Wisp Study (${checkedCount})`:'仅新建文献条目'}
               </button>
             </div>
           </div>
@@ -2726,6 +2854,8 @@
     `;
 
     applyWrapPosition();
+    if (shadow.querySelector('.body')) shadow.querySelector('.body').scrollTop = oldScroll;
+    if (shadow.querySelector('.list')) shadow.querySelector('.list').scrollTop = oldListScroll;
 
     const miniBtn = shadow.getElementById('wisp-mini');
     if (miniBtn) {
@@ -2849,34 +2979,113 @@
     const foldListBtn = shadow.getElementById('wisp-fold-list');
     if (foldListBtn) foldListBtn.onclick = () => { state.listFolded = !state.listFolded; render(); };
 
-    const logsBtn = shadow.getElementById('wisp-logs');
-    if (logsBtn) logsBtn.onclick = async () => {
+    const on = (id,fn) => {const el=shadow.getElementById(id); if(el) el.onclick=fn;};
+    on('wisp-logs', async () => {
       await bridgePostLog({
-        event: 'page_snapshot',
-        pageUrl: location.href,
-        paperTitle: state.meta ? state.meta.title : '',
-        doi: state.meta ? state.meta.doi : '',
-        summary: `手动诊断快照：识别到 ${state.items.length} 个候选链接`,
-        candidates: state.items.map(it => ({ label: it.label, url: it.url, kind: it.kind, roleHint: it.roleHint, checked: it.checked }))
+        event:'page_snapshot', runId:state.scanId, stage:'scan', pageUrl:location.href,
+        scriptVersion:SCRIPT_VERSION, wispVersion:state.wispVersion, paperTitle:state.meta?.title || '',
+        libraryId:state.selectedLibrary, libraryName:state.libraries.find(l=>l.id===state.selectedLibrary)?.name,
+        paperId:state.matched?.id, matchedBy:state.matched?.matchedBy, hasMain:!!state.matched?.hasMainPdf,
+        doi:state.meta?.doi, pmid:state.meta?.pmid, candidateCount:totalCount,
+        selectedCount:checkedCount, missingCount:totalCount-storedCount,
+        candidates:state.items.map(({label,url,fileName,kind,roleHint,checked,alreadyStored})=>({label,url,fileName,kind,roleHint,checked,alreadyStored}))
       });
-      window.open(`${BRIDGE_BASE}/logs`, '_blank', 'noopener');
+      window.open(`${BRIDGE_BASE}/logs`,'_blank','noopener');
+    });
+    on('skip-file',()=>stopDownload(false));
+    on('cancel-run',()=>stopDownload(true));
+    on('copy-ocr', async ()=>{
+      const names=state.ocr.join('\n');
+      try {await navigator.clipboard.writeText(names);state.statusText='待核查文件清单已复制';render();}
+      catch {window.prompt('复制待 OCR 文件清单',names);}
+    });
+    if (state.busy) {
+      shadow.querySelectorAll('.body input, .body select, .body button, #wisp-rescan').forEach(el=>{
+        if (!['skip-file','cancel-run'].includes(el.id)) el.disabled=true;
+      });
+      return;
+    }
+    on('wisp-rescan',()=>rescan(false));
+    on('edit-identity',()=>{state.editIdentity=!state.editIdentity;render();});
+    const identityInput=shadow.getElementById('identity-value');
+    if (identityInput) {
+      identityInput.value=identityDraft;
+      on('identity-submit',()=>associatePaper(identityInput.value));
+      identityInput.onkeydown=e=>{if(e.key==='Enter')associatePaper(identityInput.value);};
+    }
+    const roleControl=shadow.getElementById('pdf-role');
+    if (roleControl && isSupplementUrl(location.href)) {
+      roleControl.disabled = true;
+      roleControl.title = '已识别为出版商附件链接，将按补充材料保存';
+    }
+    if (roleControl) roleControl.onchange=()=>{
+      const it=state.items.find(it=>it.id==='main-pdf');
+      if (!it) return;
+      state.meta.attachment=roleControl.value==='supplement';
+      it.kind=it.roleHint=roleControl.value;
+      it.label=state.meta.attachment?guessFileName(it.url,'补充材料 PDF'):'正文 PDF';
+      it.choice=true;
+      selectMissing(state.items,state.matched);render();
     };
-
-    const rescanBtn = shadow.getElementById('wisp-rescan');
-    if (rescanBtn) rescanBtn.onclick = () => {
-      state.meta = collectMetadata();
-      state.items = scanCandidates();
+    const libSel=shadow.getElementById('wisp-lib');
+    if (libSel) libSel.onchange=e=>{
+      state.selectedLibrary=e.target.value;
+      state.initializedGroups=false;
+      state.scanId=newRunId();
+      state.ocr=[];
+      for (const it of state.items) {
+        it.error='';
+        if (!it.localBytes && !it.id.startsWith('custom-')) it.choice=undefined;
+      }
       refreshStatus(state.selectedLibrary);
     };
-    const libSel = shadow.getElementById('wisp-lib');
-    if (libSel) libSel.onchange = e => {
-      state.selectedLibrary = e.target.value;
-      refreshStatus(state.selectedLibrary);
+    const selectGroup = (key,all) => {
+      const group=state.items.filter(it=>!it.alreadyStored&&(!key||groupKey(it)===key));
+      const next=all ?? !group.every(it=>it.checked);
+      for(const it of group)it.choice=it.checked=next;
+      render();
     };
+    on('select-missing',()=>selectGroup('',true));
+    on('select-none',()=>selectGroup('',false));
+    on('expand-all',()=>{state.folded.clear();render();});
+    on('select-prefs',()=>{state.showPrefs=!state.showPrefs;render();});
+    shadow.querySelectorAll('.group-select').forEach(el=>el.onclick=()=>selectGroup(el.dataset.key));
+    shadow.querySelectorAll('.group-toggle').forEach(el=>el.onclick=()=>{
+      const key=el.dataset.key;
+      if (state.folded.has(key)) state.folded.delete(key); else state.folded.add(key);
+      render();
+    });
+    shadow.querySelectorAll('.select-pref').forEach(el=>el.onchange=()=>{
+      updatePrefs(p=>{p.selection[el.dataset.key]=el.checked;});
+      selectMissing(state.items,state.matched);
+      render();
+    });
+    shadow.querySelectorAll('.retry').forEach(el=>el.onclick=()=>runIngest(state.items[el.dataset.idx].id));
+    shadow.querySelectorAll('.link-repair').forEach(el=>el.onclick=()=>{
+      const it=state.items[el.dataset.idx];
+      const raw=window.prompt('粘贴此文件的可访问链接');
+      if (!raw || !/^https?:\/\/[^\s]+$/i.test(raw.trim())) return;
+      it.url=normalizeWileyPdf(raw.trim());it.fallbackUrls=[];it.localBytes=null;it.choice=it.checked=true;
+      it.error='替代链接已就绪'; render();
+    });
+    shadow.querySelectorAll('.local-repair').forEach(el=>el.onclick=()=>{
+      const it=state.items[el.dataset.idx];
+      const input=document.createElement('input');input.type='file';
+      input.onchange=async()=>{
+        const f=input.files?.[0];
+        if (!f||state.busy||!state.items.includes(it)) return;
+        if (!f.size || f.size>MAX_RAW_BYTES) {it.error='请选择非空且不超过 144 MiB 的文件';render();return;}
+        const data=await f.arrayBuffer();
+        if (state.busy||!state.items.includes(it)) return;
+        it.localBytes=new Uint8Array(data);it.fileName=f.name;it.label=f.name;it.choice=it.checked=true;
+        it.error='替代文件已就绪';render();
+      };
+      input.click();
+    });
     shadow.querySelectorAll('.wisp-chk').forEach(el => {
       el.onchange = e => {
         const idx = parseInt(e.target.dataset.idx, 10);
-        if (state.items[idx]) state.items[idx].checked = e.target.checked;
+        if (state.items[idx]) state.items[idx].choice = state.items[idx].checked = e.target.checked;
         render();
       };
     });
@@ -2887,12 +3096,13 @@
       };
     });
     const customIn = shadow.getElementById('wisp-custom-url');
+    if (customIn) customIn.value = customDraft;
     const addAtt = shadow.getElementById('wisp-add-att');
     const addMain = shadow.getElementById('wisp-add-main');
     const pickFileBtn = shadow.getElementById('wisp-pick-file');
     const fileInput = shadow.getElementById('wisp-file-input');
-    if (addAtt && customIn) addAtt.onclick = () => { if (addCustomUrl(customIn.value, 'supplement')) render(); };
-    if (addMain && customIn) addMain.onclick = () => { if (addCustomUrl(customIn.value, 'fulltext')) render(); };
+    if (addAtt && customIn) addAtt.onclick = () => { if (addCustomUrl(customIn.value, 'supplement')) { customIn.value=''; render(); } };
+    if (addMain && customIn) addMain.onclick = () => { if (addCustomUrl(customIn.value, 'fulltext')) { customIn.value=''; render(); } };
     if (pickFileBtn && fileInput) {
       pickFileBtn.onclick = () => fileInput.click();
       fileInput.onchange = async e => {
@@ -2916,7 +3126,7 @@
       };
     }
     const sendBtn = shadow.getElementById('wisp-send');
-    if (sendBtn) sendBtn.onclick = runIngest;
+    if (sendBtn) sendBtn.onclick = () => runIngest();
   }
 
   function escapeHtml(s) {
@@ -2954,6 +3164,8 @@
     const curBare = barePageUrl(location.href);
     if (curBare !== lastBareHref) {
       lastBareHref = curBare;
+      ++state.revision;
+      if (state.busy) stopDownload(true);
       syncMenuCommands();
       if (isScholarlyPage() && shouldAutoMount()) {
         state.open = false;

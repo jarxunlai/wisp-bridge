@@ -1,0 +1,217 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Wisp Bridge · 入库记录与诊断</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f6f2;color:#192c27;font:14px/1.6 "Segoe UI","Microsoft YaHei",sans-serif}
+main{width:min(1080px,94%);margin:36px auto 64px}header,.line,nav,.tools{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px}
+h1,h2,p{margin:0}h1{font-size:27px;letter-spacing:.4px}h2{font-size:16px;margin:6px 0;overflow-wrap:anywhere}
+small,.meta{color:#65746c;font-size:12px}small{letter-spacing:1px;font-weight:600}a{color:#09694b;text-decoration:none}
+button,input,select,.btn{font:inherit;padding:7px 12px;background:#fff;border:1px solid #d6ddd6;border-radius:8px;color:#24493e}
+button,summary{cursor:pointer}button:hover,.btn:hover{border-color:#29765b}button.active,.primary{background:#175842;color:white;border-color:#175842}
+button:disabled{opacity:.6;cursor:wait}nav{margin:22px 0 10px;justify-content:flex-start;gap:6px}input{flex:1;min-width:160px}
+article,.box{padding:16px 20px;margin:12px 0;border-radius:14px;border:1px solid #dce1db;background:white}
+.tag{font-size:12px;color:#175842;background:#e6f3eb;padding:3px 8px;border-radius:5px;display:inline-block;margin:3px 5px 3px 0}
+.warn{background:#fff2db;color:#965100}.bad{background:#fcecea;color:#a3352b}
+details{border-top:1px solid #edf0ed;margin-top:12px;padding-top:10px}summary{color:#35654d;font-weight:600}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f6f8f6;padding:12px;max-height:350px;overflow:auto;font:12px/1.5 Consolas,monospace}
+table{border-collapse:collapse;width:100%;font-size:13px}th,td{text-align:left;border-bottom:1px solid #edf0ed;padding:7px;overflow-wrap:anywhere}
+#hint{position:fixed;bottom:10px;right:12px;background:#163f32;color:#fff;border-radius:9px;padding:9px 16px}#hint:empty{display:none}
+#count{margin-top:12px}.tools{justify-content:flex-start}article .tools{margin-top:10px}article button,article .btn{font-size:12px;padding:4px 9px}
+@media(max-width:600px){main{margin-top:18px}article{padding:12px}h1{font-size:22px}nav button{font-size:12px;padding:6px 8px}}
+</style></head>
+<body><main>
+<header><div><small>WISP BRIDGE　/　v__VERSION__</small><h1>入库记录与诊断</h1></div>
+<div class="tools"><a class="btn" href="/logs">刷新记录</a><button id="check">核对筛选结果</button><button id="copy" class="primary">复制脱敏报告</button></div></header>
+<p class="meta">状态来自本机日志，可能滞后。核对只查询已有条目，不改动文献。复制报告会省略标题、网址、库名和标识符。</p>
+<details id="stats" class="box"><summary>按站点查看文件拉取情况</summary><div></div></details>
+<nav id="filters"></nav>
+<div class="tools"><input type="search" id="search" placeholder="搜索标题、DOI、站点或文件名" aria-label="搜索记录"><select id="library" aria-label="文献库"><option value="">全部文献库</option></select></div>
+<p class="meta" id="count"></p><section id="list"></section><button id="more" hidden>显示更多</button>
+<p role="status" id="hint"></p></main>
+<script type="application/json" id="events">__EVENTS__</script>
+<script>
+'use strict';
+const $ = id=>document.getElementById(id);
+const arr=x=>Array.isArray(x)?x.filter(t=>t && typeof t==='object'):[];
+const events=arr(JSON.parse($('events').textContent));
+const esc=x=>String(x??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const host=x=>{try {return new URL(x).hostname.replace(/^www\./,'')}catch{return '未知站点'}};
+const short=t=>String(t.via).startsWith('short-circuit') || t.errorKind==='skipped_host';
+const failure=t=>t.ok===false && !short(t) && !['cancelled','skipped'].includes(t.errorKind);
+const time=s=>new Date(s).toLocaleString('zh-CN',{hour12:false});
+const groupMap=new Map(), stats=new Map(), libraries=new Map();
+const runKeys=new Map();
+const keyOf=e=>JSON.stringify([e.libraryId,e.paperId||e.doi||e.pageUrl||e.paperTitle||e.runId||e.ts]);
+for(const e of events)if(e.paperId && e.runId)runKeys.set(e.runId,keyOf(e));
+for(const e of events){
+  const key=runKeys.get(e.runId)||keyOf(e);
+  if(!groupMap.has(key)) groupMap.set(key,{entries:[],idx:groupMap.size});
+  const group=groupMap.get(key);
+  group.entries.push(e);
+  if(e.libraryId && e.libraryName)libraries.set(e.libraryId,e.libraryName);
+  const site=host(e.pageUrl);
+  if(!stats.has(site))stats.set(site,[0,0,0,0]);
+  const counts=stats.get(site);
+  for(const t of arr(e.clientTraces)){
+    counts[t.ok?0:failure(t)?1:2]++;
+  }
+  counts[3]+=arr(e.failed).length;
+}
+
+const groups=[...groupMap.values()];
+function findDuplicates(){
+  const sizes=new Map();
+  for(const g of groups){
+    g.duplicate=false;
+    if(g.trash || !g.entry.libraryId || !g.entry.paperId)continue;
+    const files=g.current || g.entries.flatMap(e=>arr(e.saved));
+    for(const f of files){
+      if(f.kind!=='fulltext'||!f.sizeBytes)continue;
+      const key=JSON.stringify([g.entry.libraryId,f.sizeBytes,f.format]);
+      const previous=sizes.get(key);
+      if(previous && previous!==g)g.duplicate=previous.duplicate=true;
+      sizes.set(key,g);
+    }
+  }
+}
+for(const g of groups){
+  const log=g.entries;
+  const e=g.entry=log.find(x=>x.event==='ingest'&&x.paperId)||log.find(x=>x.paperId)||log[0];
+  g.last=log[0];
+  g.domain=host(e.pageUrl);
+  g.snapshot=!log.some(x=>x.event==='ingest');
+  const files=log.flatMap(x=>arr(x.saved).concat(arr(x.skipped)));
+  g.ocr=[...new Set(files.filter(f=>f.textError).map(f=>f.fileName))];
+  g.hasMain=g.last.hasMain===true||e.hasMain===true||files.some(f=>f.kind==='fulltext');
+  const recent=['run_end','cancelled','page_snapshot'].includes(g.last.event) ? g.last : log.find(x=>x.event==='ingest')||g.last;
+  g.unfinished=(recent.missingCount>0||g.last.event==='run_start'||arr(recent.failed).length>0||arr(recent.clientTraces).some(t=>!t.ok)||['ingest_error','ingest_all_fetch_failed','cancelled'].includes(g.last.event));
+  g.weak=/^(showpdf|download|[a-z]{2,5}\d{3,6}|.*_MOESM\d+_ESM)$/i.test(e.paperTitle||'')||/\/MediaObjects\//i.test(e.doi);
+  g.search=[e.paperTitle,e.doi,g.domain,...files.map(f=>f.fileName)].join(' ').toLowerCase();
+}
+findDuplicates();
+for(const [id,name] of libraries)$('library').append(new Option(name,id));
+$('stats').querySelector('div').innerHTML='<table><thead><tr><th>站点</th><th>拉取成功</th><th>拉取失败</th><th>跳过或取消</th><th>校验或写入失败</th></tr></thead><tbody>'+[...stats].map(([h,c])=>`<tr><td>${esc(h)}</td>${c.map(n=>'<td>'+n+'</td>').join('')}</tr>`).join('')+'</tbody></table>';
+const filters={'全部':()=>true,'缺少正文':g=>!g.snapshot&&!g.hasMain&&!g.trash,'未完成':g=>g.unfinished&&!g.trash,'待 OCR':g=>g.ocr.length&&!g.trash,'疑似重复':g=>g.duplicate,'核对标题':g=>g.weak&&!g.trash,'仅诊断':g=>g.snapshot};
+let mode='全部',limit=25,visible=[];
+const tag=(s,c='')=>`<span class="tag ${c}">${esc(s)}</span>`;
+function detail(e){
+  const label=({page_snapshot:'页面快照',ingest:e.paperAdded?'新建入库':'入库记录',ingest_all_fetch_failed:'拉取失败',ingest_error:'写入失败',cancelled:'已取消',run_start:'开始拉取',run_end:'任务结束'})[e.event]||e.event;
+  const traces=arr(e.clientTraces).map(t=>`<div>${tag(t.ok?'OK':short(t)?'同站跳过':failure(t)?'FAIL':'已停止',t.ok?'':failure(t)?'bad':'warn')} ${esc(t.label)} · ${esc(t.httpStatus||'—')} · ${esc(t.via)} · ${esc(t.elapsedMs)} ms ${esc(t.error)}</div>`).join('');
+  return `<details><summary>${esc(time(e.ts))}　${esc(label)}　新增 ${arr(e.saved).length} · 已存 ${arr(e.skipped).length} · 异常 ${arr(e.clientTraces).filter(failure).length+arr(e.failed).length}</summary>
+    ${traces}${arr(e.failed).map(f=>tag((f.fileName||'')+' '+f.reason,'bad')).join('')}<pre>${esc(JSON.stringify(e,null,2))}</pre></details>`;
+}
+function card(g){
+  const e=g.entry;
+  const href=/^10\.\d{4,9}\/[^\s]+$/.test(e.doi)&&!g.weak?'https://doi.org/'+encodeURI(e.doi):/^https?:\/\//.test(e.pageUrl)?e.pageUrl:'';
+  return `<article data-i="${g.idx}"><div class="line meta"><span>${esc(e.libraryName||'未指定库')}　/　${esc(g.domain)}</span><span>${esc(time(g.last.ts))}</span></div>
+    <h2>${esc(e.paperTitle||e.doi||e.error||'未识别论文')}</h2>
+    ${g.snapshot?tag('仅诊断','warn'):g.trash?tag('已在回收站','warn'):g.hasMain?tag('正文已存'):tag('未见正文','warn')}
+    ${g.verified?tag('已核对 · '+g.fileCount+' 个文件'):''}
+    ${g.unfinished?tag('有未完成项','warn'):''}${g.weak?tag('请核对标题','warn'):''}${g.duplicate?tag('同库正文大小相同，需核对','warn'):''}
+    ${g.ocr.map(name=>tag('待 OCR · '+name,'warn')).join('')}
+    <div class="meta">${esc(e.doi)}　${esc(g.message||'')}</div>
+    <div class="tools">${href?`<a class="btn" target="_blank" rel="noreferrer noopener" href="${esc(href)}">打开来源</a>`:''}
+    ${e.libraryId&&(e.doi||e.pmid||e.paperTitle)?'<button data-action="verify">核对当前文件</button>':''}
+    <button data-action="copy">复制脱敏报告</button></div>
+    <details class="history"><summary>查看 ${g.entries.length} 条记录</summary><div></div></details></article>`;
+}
+function render(){
+  const search=$('search').value.trim().toLowerCase();
+  const base=groups.filter(g=>(!$('library').value||$('library').value===g.entry.libraryId)&&g.search.includes(search));
+  $('filters').innerHTML=Object.entries(filters).map(([k,f])=>`<button class="${mode===k?'active':''}" data-filter="${k}">${k} ${base.filter(f).length}</button>`).join('');
+  visible=base.filter(filters[mode]);
+  $('count').textContent=`${visible.length} 组匹配 · 当前日志共 ${events.length} 条事件 · 时间按本机显示`;
+  $('list').innerHTML=visible.slice(0,limit).map(card).join('')||'<p class="box">没有符合条件的记录</p>';
+  $('more').hidden=visible.length<=limit;
+}
+function report(list){
+  return JSON.stringify(list.map(g=>({site:g.domain,events:g.entries.map(e=>({
+    event:e.event,stage:e.stage,bridge:e.bridgeVersion,script:e.scriptVersion,wisp:e.wispVersion,
+    candidates:e.candidateCount,selected:e.selectedCount,saved:arr(e.saved).length,failed:arr(e.failed).length,
+    textErrors:arr(e.saved).filter(f=>f.textError).length,
+    files:arr(e.clientTraces).map(t=>({ok:t.ok,status:t.httpStatus,kind:t.errorKind,role:t.roleHint,via:t.via,ms:t.elapsedMs,bytes:t.sizeBytes,retries:t.retries}))
+  }))})),null,2);
+}
+let timer;
+function hint(msg){$('hint').textContent=msg;clearTimeout(timer);timer=setTimeout(()=>$('hint').textContent='',4000)}
+async function copy(list){
+  const data=report(list);
+  try {await navigator.clipboard.writeText(data);hint('已复制脱敏报告')} catch {window.prompt('复制脱敏报告',data)}
+}
+async function queryStatus(q) {
+  // A dropped loopback connection is safe to retry for this read-only lookup.
+  for(let attempt=0;;attempt++) {
+    try {
+      const res=await fetch('/status?'+q,{headers:{'X-Wisp-Bridge':'wisp-local-v1'},signal:AbortSignal.timeout(15000)});
+      return await res.json();
+    } catch(err) {
+      if(attempt || !(err instanceof TypeError))throw err;
+      await new Promise(resolve=>setTimeout(resolve,250));
+    }
+  }
+}
+async function verify(g,btn,batch=false){
+  const e=g.entry;
+  btn.disabled=true;
+  try{
+    const q=new URLSearchParams({library:e.libraryId,verifyId:e.paperId||'',doi:e.doi||'',pmid:e.pmid||'',title:e.paperTitle||''});
+    const s=await queryStatus(q);
+    if(!s.ok||!s.matched||s.defaultLibrary!==e.libraryId||(e.paperId&&s.matched.id!==e.paperId))throw Error('未匹配原条目，请核对文献标识');
+    const files=arr(s.matched.files);
+    g.ocr=g.ocr.filter(name=>files.some(f=>f.title===name));
+    const snapshot=g.entries.find(x=>x.candidates);
+    if(snapshot) {
+      const names=new Set(files.map(f=>String(f.title).toLowerCase()));
+      const missing=arr(snapshot.candidates).filter(c=>{
+        if(c.kind==='fulltext')return !s.matched.hasMainPdf;
+        const name=String(c.fileName || c.url?.split('/').pop() || '').toLowerCase();
+        return !names.has(name);
+      });
+      g.unfinished=missing.length>0;
+      g.gaps=missing.length?'快照还有 '+missing.length+' 个候选未按文件名匹配。':'';
+    } else if (g.hasMain && !arr(e.failed).length && arr(e.clientTraces).filter(failure).every(t=>t.roleHint==='fulltext'||t.label==='正文 PDF') && !g.last.missingCount) {
+      g.unfinished=false;
+    }
+    g.current=files;
+    g.verified=true;g.trash=s.matched.inTrash;if(g.trash)g.unfinished=false;g.hasMain=s.matched.hasMainPdf;g.fileCount=files.length;
+    g.message=(g.gaps||'')+'当前文件 · '+files.map(f=>f.title).join('、');
+    if(!batch){findDuplicates();render()}
+    return true;
+  }catch(err){
+    g.message=(g.verified?'本次未完成，保留上次核对结果 · ':'核对未完成 · ')+err.message;
+    if(!batch){hint(err.message);render()}
+    return false;
+  }finally{if(!batch)btn.disabled=false}
+}
+$('list').addEventListener('toggle',ev=>{
+  if(!ev.target.matches('.history[open]'))return;
+  const box=ev.target.querySelector('div');
+  if(!box.childNodes.length)box.innerHTML=groups[ev.target.closest('article').dataset.i].entries.map(detail).join('');
+},true);
+$('list').onclick=ev=>{
+  const btn=ev.target.closest('button');if(!btn)return;
+  const g=groups[btn.closest('article').dataset.i];
+  if(btn.dataset.action==='copy')copy([g]);else verify(g,btn);
+};
+$('filters').onclick=ev=>{if(ev.target.dataset.filter){mode=ev.target.dataset.filter;limit=25;render()}};
+$('search').oninput=$('library').onchange=()=>{limit=25;render()};
+$('check').onclick=async()=>{
+  const btn=$('check');
+  const targets=visible.filter(g=>g.entry.libraryId&&g.entry.paperId);
+  if(!targets.length)return hint('这些记录没有可核对的条目 ID');
+  btn.disabled=true;
+  let matched=0;
+  try {
+    for(const [index,g] of targets.entries()){
+      btn.textContent=`正在核对 ${index+1}/${targets.length}`;
+      if(await verify(g,btn,true))matched++;
+    }
+    findDuplicates();
+    render();
+    hint(`已核对 ${matched} 组 · ${targets.length-matched} 组未匹配，保留原记录`);
+  }finally{btn.disabled=false;btn.textContent='核对筛选结果'}
+};
+$('more').onclick=()=>{limit+=25;render()};
+$('copy').onclick=()=>copy(visible);
+render();
+</script></body></html>

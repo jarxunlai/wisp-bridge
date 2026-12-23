@@ -27,19 +27,28 @@
 
 ## 核心特性
 
-- **对 Wisp Study 零侵入、零内部库耦合**：完全独立运行，不修改 Wisp Study 源码、不直接读写 `wisp-paper.sqlite` / `settings.json`，仅通过 Wisp Study 官方扩展约定（`cli.json` + `wisp mcp` `contract: 1`）通信，永远兼容客户端后续升级。
+- **对 Wisp Study 零侵入、零内部库耦合**：完全独立运行，不修改 Wisp Study 源码、不直接读写 `wisp-paper.sqlite` / `settings.json`，仅通过 Wisp Study 官方扩展约定（`cli.json` + `wisp mcp` `contract: 1`）通信，接收端会检查接口版本是否兼容。
 - **一键抓取四类核心材料**：
   - **正文 PDF（`fulltext`）**：自动解包 ScienceDirect（`sciencedirectassets.com` 签名流）、Wiley（`/epdf/` → `/pdfdirect/`）等 HTML 阅读器外壳页；
   - **同行评议（Peer Review）**：根据链接上下文与 PDF 首页流文本轻量嗅探自动识别审稿意见与作者回复信，写入 `同行评议 · <出版商> · <说明>` 备注；
   - **补充表格（Supplementary Tables）**：原生校验 `.xlsx` / `.xlsm` / `.csv` / `.tsv` 结构并自动标注 `补充表格 · ...`；
   - **补充材料（Supplements）**：自动合并 BMJ / HighWire 等平台的同源双链接，过滤参考文献与网页插图噪声。
-- **直接对接 AI 忠于原文问答**：入库时经官方 `wisp add_files` 自动完成正文与所有补充材料 / 同行评议 PDF 的逐页文本提取，切回 Wisp Study 窗口即自动刷新并参与 AI 提问与引文核验。
-- **智能匹配与多文献库支持**：
-  - 通过 `cli.json` 自动定位本机 `wisp` 并读取当前打开的文献库（`openLibrary`），支持在网页浮窗下拉框中随时切换目标库；
-  - 按规范化 DOI、PMID 或标题自动匹配库内已有文献（含「筛选」队列与回收站状态提示），对**已入库的正文与附件自动标记 `✓已存` 并默认取消勾选**；若库中尚无该篇，自动调用 `add_paper` 拉取 Crossref / PubMed 元数据新建条目并原子挂载全部文件。
+- **核对正文与补充文件**。面板先查询当前文献库，按正文、同行评议、表格、方法、报告摘要等分组。已存齐的分组默认收起。自动勾选前 12 份符合偏好的缺失附件。视频、压缩包、图片默认按需选择，可在「选择偏好」中保存习惯。备注优先使用网页表格标题与说明，保留附件原始文件名。
+- **跨标签页关联论文**。脚本在油猴存储中短期缓存最近 24 篇论文的关联信息，有效期 30 分钟。PDF 页按候选链接、DOI、出版商文章编号匹配。遇到不明确的下载页，点「关联论文」，输入 DOI、PMID 或完整标题后查询。确认目标库、匹配条目与文件角色，再决定是否入库。
+- **固定目标与分批提交**。点击发送时固定目标库、论文、文件和备注。下载过程中可跳过当前文件或停止后续下载，已经提交的批次会保留。正文单独提交，附件每批最多 6 份，按约 32 MiB 原始数据拆批，更大的单个文件独立提交。单文件上限 144 MiB，预留 Base64 和 JSON 空间。更大的文件请直接在 Wisp 中导入。
+- **区分已保存与已提取文字**。面板会列出 Wisp 返回文字提取异常的文件，可复制清单后核查或自行 OCR。Bridge 不自动执行 OCR。
 - **「微信学习法」公众号推文一键归档**：原生支持微信公众号文章页（`mp.weixin.qq.com`，含常规富文本推文、mdnice 代码排版及图文轮播笔记），自动提取公众号名称、原创作者、精确发布时间、「阅读原文」链接与文中提及 DOI，将多级嵌套正文、R/Python 代码块、表格与公式解析为结构化 **Markdown 正文（`fulltext`）** 直接送入 Wisp Study（支持全文检索与 AI 问答），并可选勾选保存推文高清配图。
 - **极简可拖拽贴边浮窗与分级关闭选项**：默认折叠为 `36×36px` 半透明小圆标 `W`，支持全屏自由拖拽、拖至左右边缘**吸边半隐身**、`Esc` 一键折叠与候选列表单独收起；点击右上角 `✕`（或右键悬浮球）弹出「收起小圆标 / 贴边半隐身 / 本次关闭直到下次访问 / 当前网站禁用 / 永久禁用」选项，避免误触消失，并可随时通过油猴菜单或面板内一键恢复。
-- **抗频控退避与可视化诊断日志**：内置多文件礼貌间隔、标签页内 `HTTP 403 / 429 / 5xx` 指数退避自动重试、严格文件魔数校验（拦截伪装成 `.pdf` 的 HTML 报错/验证页），并提供 `http://127.0.0.1:19421/logs` 可视化诊断面板与本地 `bridge.log` / `bridge.jsonl` 双格式日志。
+- **下载恢复与诊断**。网络繁忙时按 429 或 502–504 退避。遇到权限或验证页时可直接打开文件、换链接或选择已下载文件，点「仅重试此文件」单独补齐。单次文件拉取的等待上限为 180 秒。
+- **本机入库记录**。访问 [本机记录页](http://127.0.0.1:19421/logs) 按文献库、论文、站点、文件名和状态筛选。状态来自本地日志，可点击「核对当前文件」或「核对筛选结果」只读检查当前库。疑似重复按同库正文格式和大小提示，程序不会自动合并或删除。
+
+### 0.6.0 升级注意事项
+
+接收端内嵌同版本脚本。升级接收端后，在装有 Tampermonkey 的浏览器中打开 [本机脚本](http://127.0.0.1:19421/wisp-study-bridge.user.js) 更新并刷新已打开的文章页。脚本和接收端版本不同时，面板会提示。
+
+老版本创建的占位标题条目和入库错误需要在 Wisp Study 中人工核对，建议先检查「核对标题」「疑似重复」和「缺少正文」。切勿仅凭文件大小删除文献。
+
+诊断页渲染旧记录时会过滤 URL 参数，新写入的 `bridge.log` 和 `bridge.jsonl` 同样过滤查询参数、URL 凭据和响应正文预览。历史磁盘文件未重写，可能包含签名地址。向外部反馈请使用「复制脱敏报告」，发送前仍请核对内容。
 
 ---
 
@@ -55,7 +64,7 @@ flowchart LR
 
 > **安全与合规说明**
 > - 本工具**不包含任何绕过付费墙或破解反爬验证码的行为**，仅在你本人浏览器正常打开且拥有合法访问权限的页面内代为归档文件。
-> - 本地接收端仅绑定回环地址 `127.0.0.1:19421`，所有读写接口强制校验自定义扩展头 `X-Wisp-Bridge: wisp-local-v1`，拒绝普通网页跨站请求（返回 `403 Forbidden`）。
+> - 本地接收端仅绑定回环地址 `127.0.0.1:19421`，API 接口 `/status`、`/ingest` 和 `/log` 校验自定义扩展头 `X-Wisp-Bridge: wisp-local-v1`，缺少该头时返回 `403 Forbidden`。同机浏览器可直接访问 `/logs` 及安装脚本，日志页仍显示文献标题和库名。
 
 ---
 
@@ -73,7 +82,7 @@ flowchart LR
    - 若为全新安装，默认安装到用户目录下的 `.wisp-bridge` 文件夹（例如 Windows 的 `%USERPROFILE%\.wisp-bridge` 或 macOS/Linux 的 `~/.wisp-bridge`）。
 
 2. 获取并启动本地接收端（监听 `127.0.0.1:19421`）：
-   - Windows 优先路径（免编译）：通过 GitHub Releases 下载最新版的 `wisp-bridge-windows-x64.zip`（https://github.com/jarxunlai/wisp-bridge/releases/latest），解压至安装目录；随后为了同时拿齐最新脚本也可同步最新 `main` 分支的 `wisp-study-bridge.user.js`。执行 `powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1` 配置无黑框开机静默自启并立即在后台拉起 `wisp_bridge.exe --quiet`。
+   - Windows 优先路径（免编译）：通过 GitHub Releases 下载最新版的 `wisp-bridge-windows-x64.zip`（https://github.com/jarxunlai/wisp-bridge/releases/latest），解压至安装目录，保持压缩包内的脚本与接收端配套。执行 `powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1` 配置无黑框开机静默自启并立即在后台拉起 `wisp_bridge.exe --quiet`。
    - macOS / Linux（或本地已装 Rust 且希望直接从源码构建）：`git clone https://github.com/jarxunlai/wisp-bridge.git`（若已存在则 `git pull --ff-only`），执行 `cargo build --release --locked`，并在后台启动 `wisp_bridge --quiet`。
 
 3. 本地服务自检（必须验证通过）：
@@ -81,7 +90,7 @@ flowchart LR
    - 验证携带请求头 `X-Wisp-Bridge: wisp-local-v1` 访问 `http://127.0.0.1:19421/status` 返回 `"ok": true`，并向我汇报识别到的 `wisp` 路径与版本（`wispPath` / `wispVersion` / `contract`）以及文献库列表（`libraries`）。
 
 4. 浏览器 Tampermonkey 脚本安装 / 更新：
-   - 如果你有浏览器操作工具：请在浏览器中打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js`（或 `https://raw.githubusercontent.com/jarxunlai/wisp-bridge/main/wisp-study-bridge.user.js`），协助触发或点击 Tampermonkey 的「安装 / 重新安装 / 更新」按钮；若浏览器尚未安装 Tampermonkey，或 Edge / Chrome 尚未在扩展管理页开启 Tampermonkey 的「允许用户脚本（Allow User Scripts）/ 开发人员模式」，请明确提示我开启。
+   - 如果你有浏览器操作工具：请在浏览器中打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js`，协助触发或点击 Tampermonkey 的「安装 / 重新安装 / 更新」按钮；若浏览器尚未安装 Tampermonkey，或 Edge / Chrome 尚未在扩展管理页开启 Tampermonkey 的「允许用户脚本（Allow User Scripts）/ 开发人员模式」，请明确提示我开启。
    - 如果你只有终端权限：请直接调用系统默认浏览器打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js`（Windows 用 `Start-Process`，macOS 用 `open`，Linux 用 `xdg-open`），提醒我在弹出的 Tampermonkey 页面点一下「安装 / 更新」即可。
 ```
 
@@ -90,14 +99,14 @@ flowchart LR
 ```text
 请帮我将本机的 Wisp Bridge 更新到 https://github.com/jarxunlai/wisp-bridge 的最新版本：
 1. 找到本机当前运行的 `wisp_bridge` 所在目录并停止旧进程；
-2. Windows 下拉取最新 GitHub Release 的 `wisp-bridge-windows-x64.zip` 及 `main` 分支最新的 `wisp-study-bridge.user.js` 覆盖更新（或如果是 Git 克隆目录，执行 `git pull --ff-only` 并重新 `cargo build --release --locked` 更新可执行文件）；
+2. Windows 下拉取最新 GitHub Release 的 `wisp-bridge-windows-x64.zip` 覆盖更新并使用包内的配套脚本（或如果是 Git 克隆目录，执行 `git pull --ff-only` 并重新 `cargo build --release --locked` 更新可执行文件）；
 3. 重新在后台静默启动 `wisp_bridge --quiet`，校验 `http://127.0.0.1:19421/status`（带头 `X-Wisp-Bridge: wisp-local-v1`）在线后，用浏览器打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js` 让我一键完成油猴脚本升级。
 ```
 
 ### 3. 遇到个别新期刊抓不到时的 AI 自动读日志排障 Prompt
 
 ```text
-我刚在浏览器用 Wisp Bridge 抓取某篇期刊文献时遇到了漏抓或报错。请你直接读取 Wisp Bridge 安装目录下的 `logs/bridge.log` 和 `logs/bridge.jsonl`（或检查 `http://127.0.0.1:19421/logs`），根据候选链接快照、HTTP 状态码、重定向链和响应首部预览定位原因，并优化 `wisp-study-bridge.user.js` 或 `src/main.rs`。
+我刚在浏览器用 Wisp Bridge 抓取某篇期刊文献时遇到了漏抓或报错。请你直接读取 Wisp Bridge 安装目录下的 `logs/bridge.log` 和 `logs/bridge.jsonl`（或检查 `http://127.0.0.1:19421/logs`），根据候选链接快照、HTTP 状态码、跳转目标和错误分类定位原因，并优化 `wisp-study-bridge.user.js` 或 `src/main.rs`。
 ```
 
 ---
@@ -119,7 +128,7 @@ flowchart LR
    - **注意（Edge / Chrome 新版必看）**：进入 `edge://extensions`（或 `chrome://extensions`）→ 点开 Tampermonkey **「详细信息」** → 开启 **「允许用户脚本」（Allow User Scripts）**（或开启扩展页的「开发人员模式」）。
    - 本地服务启动后，直接在浏览器访问以下任一链接即可一键安装脚本：
      - 本地直连安装（支持自动升级）：`http://127.0.0.1:19421/wisp-study-bridge.user.js`
-     - GitHub Raw 安装：[点击安装 `wisp-study-bridge.user.js`](https://raw.githubusercontent.com/jarxunlai/wisp-bridge/main/wisp-study-bridge.user.js)
+     - 离线安装可直接使用同版安装包里的 `wisp-study-bridge.user.js`。
 
 3. **在期刊页面一键入库**
    - 打开任意学术文献页面，点击右下角半透明 **`W`** 圆标展开面板，确认目标库与勾选文件，点击 **「一键送入 Wisp Study」**。
@@ -158,9 +167,20 @@ cargo build --release --locked
 `wisp_bridge v0.4.0+` 通过 Wisp Study 官方扩展约定（`contract: 1`）写入文献库。请将 Wisp Study 升级至 **v0.26.0 或更高版本**并启动一次桌面端（会自动在配置目录生成 `cli.json`）；若是自定义编译环境，也可通过 `--wisp <path>` 或环境变量 `WISP_BIN` 指定 `wisp` 可执行文件路径。
 
 ### 3. 个别文件拉取失败如何排查？
-点击网页浮窗右上角的 **`📋`** 按钮（或访问 `http://127.0.0.1:19421/logs`），即可查看每次拉取的请求链路、HTTP 状态码、重试次数、`Content-Type` 以及异常响应首部预览；本地同时落盘于 `logs/bridge.log` 与 `logs/bridge.jsonl`。
+点击网页浮窗右上角的 **`📋`** 按钮（或访问 `http://127.0.0.1:19421/logs`），即可查看每次拉取的请求链路、HTTP 状态码、重试次数、`Content-Type` 以及错误分类；本地同时落盘于 `logs/bridge.log` 与 `logs/bridge.jsonl`。
 
 ---
+
+## 开发验证
+
+```powershell
+node --test tests/*.test.cjs
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+```
+
+浏览器脚本与日志页测试使用 Node.js 内置测试框架，无需安装 npm 依赖。Rust 测试使用模拟 MCP 服务。如果已安装兼容的 Wisp，还会通过 `--data-dir` 启用独立测试库验证 PDF、附件和微信 Markdown。更新油猴脚本后需重新编译接收端。
 
 ## 目录结构
 
@@ -170,6 +190,10 @@ wisp-bridge/
 ├── Cargo.lock                  # 锁定完整依赖树，保证可复现构建
 ├── src/
 │   └── main.rs                 # 本地 HTTP 接收端、wisp mcp 连接池、魔数校验、审稿嗅探与端到端测试
+├── src/identity.rs             # 论文匹配和附件归属校验
+├── src/diagnostics.rs          # 统一清洗与诊断记录
+├── src/logs.html               # 本地入库记录与核对页面
+├── tests/                      # 离线脚本与日志页面回归测试
 ├── wisp-study-bridge.user.js   # Tampermonkey 浏览器端脚本（Shadow DOM 可拖拽贴边浮窗）
 ├── start-background.vbs        # Windows 无窗口静默启动器
 ├── install-autostart.ps1       # Windows 开机自启安装 / 卸载脚本
