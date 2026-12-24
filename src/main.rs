@@ -16,6 +16,7 @@ mod diagnostics;
 use diagnostics::{log_client_event, log_ingest_run, render_logs_html};
 mod identity;
 use identity::{asset_title, attachment_url, check_match, parent_doi};
+mod runtime;
 
 const DEFAULT_PORT: u16 = 19421;
 const BRIDGE_HEADER: &str = "wisp-local-v1";
@@ -173,7 +174,11 @@ fn main() -> Result<()> {
     }
 
     let addr = format!("127.0.0.1:{port}");
-    let listener = TcpListener::bind(&addr).with_context(|| format!("无法监听 {addr}（可能已有另一个 wisp_bridge 正在运行）"))?;
+    runtime::start(port);
+    let listener = TcpListener::bind(&addr)
+        .inspect_err(|err| runtime::io_error("bind_failed", port, err))
+        .with_context(|| format!("无法监听 {addr}（可能已有另一个 wisp_bridge 正在运行）"))?;
+    runtime::event("listening", port, json!({}));
     let mcp = Arc::new(McpPool::new(wisp_override, MCP_IDLE_TIMEOUT));
     McpPool::spawn_idle_reaper(&mcp);
 
@@ -191,13 +196,25 @@ fn main() -> Result<()> {
     }
 
     let req_lock = Arc::new(Mutex::new(()));
-    for stream in listener.incoming().flatten() {
+    for stream in listener.incoming() {
+        let stream = match stream {
+            Ok(stream) => stream,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                runtime::io_error("accept_failed", port, &err);
+                std::thread::sleep(Duration::from_millis(250));
+                continue;
+            }
+        };
         let req_lock = req_lock.clone();
         let mcp = mcp.clone();
-        std::thread::spawn(move || {
+        if let Err(err) = std::thread::Builder::new().spawn(move || {
             let _ = handle_connection(stream, &req_lock, &mcp, quiet);
-        });
+        }) {
+            runtime::io_error("worker_failed", port, &err);
+        }
     }
+    runtime::event("listener_closed", port, json!({}));
     Ok(())
 }
 

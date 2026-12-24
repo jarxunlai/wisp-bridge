@@ -42,7 +42,11 @@
 - **下载恢复与诊断**。网络繁忙时按 429 或 502–504 退避。遇到权限或验证页时可直接打开文件、换链接或选择已下载文件，点「仅重试此文件」单独补齐。单次文件拉取的等待上限为 180 秒。
 - **本机入库记录**。访问 [本机记录页](http://127.0.0.1:19421/logs) 按文献库、论文、站点、文件名和状态筛选。状态来自本地日志，可点击「核对当前文件」或「核对筛选结果」只读检查当前库。疑似重复按同库正文格式和大小提示，程序不会自动合并或删除。
 
-### 0.6.0 升级注意事项
+### 0.6.1 升级注意事项
+
+Windows 版增加登录启动、有限次数的异常恢复和独立运行日志。**升级前停止旧版，替换文件后重新运行新版 `install-autostart.ps1`**。安装程序会先验证计划任务和监听端口，再移除本目录的旧登录快捷方式。只替换 EXE 无法启用新的后台恢复机制。
+
+浮窗现在区分本地接收端未连接、查库超时和 Wisp Study 返回的错误。「重新连接」只会重新查库，保留目标库、手工勾选、备注和拖入的文件。若写入时断线，请先核对已存文件，再决定是否补齐。
 
 接收端内嵌同版本脚本。升级接收端后，在装有 Tampermonkey 的浏览器中打开 [本机脚本](http://127.0.0.1:19421/wisp-study-bridge.user.js) 更新并刷新已打开的文章页。脚本和接收端版本不同时，面板会提示。
 
@@ -78,7 +82,7 @@ flowchart LR
 请帮我在本机安装或更新开源项目 Wisp Bridge（https://github.com/jarxunlai/wisp-bridge），并完成端到端联调验证：
 
 1. 检查已有安装：
-   - 先检查本机是否已有正在运行的 `wisp_bridge` 进程，或存在 Windows 启动项快捷方式 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup\WispStudyBridge.lnk`；若有，定位其所在安装目录以便原地升级（升级前先停止旧的 `wisp_bridge` 进程，保留原有的 `logs/` 目录）。
+   - 检查当前用户的 Windows 计划任务 `WispStudyBridge-<用户名>-19421`、运行中的 `wisp_bridge` 路径或旧版启动项 `WispStudyBridge.lnk`。在原目录升级，保留原有的 `logs/`。确认无导入任务后，0.6.1 起先运行原目录的 `.\install-autostart.ps1 -Stop`，更早的版本只停止该目录的接收端进程。
    - 若为全新安装，默认安装到用户目录下的 `.wisp-bridge` 文件夹（例如 Windows 的 `%USERPROFILE%\.wisp-bridge` 或 macOS/Linux 的 `~/.wisp-bridge`）。
 
 2. 获取并启动本地接收端（监听 `127.0.0.1:19421`）：
@@ -98,9 +102,9 @@ flowchart LR
 
 ```text
 请帮我将本机的 Wisp Bridge 更新到 https://github.com/jarxunlai/wisp-bridge 的最新版本：
-1. 找到本机当前运行的 `wisp_bridge` 所在目录并停止旧进程；
+1. 找到本机当前运行的 `wisp_bridge` 所在目录。确认无导入任务后，Windows 0.6.1 起先执行原目录的 `.\install-autostart.ps1 -Stop`，更早的版本只停止该目录的旧进程。
 2. Windows 下拉取最新 GitHub Release 的 `wisp-bridge-windows-x64.zip` 覆盖更新并使用包内的配套脚本（或如果是 Git 克隆目录，执行 `git pull --ff-only` 并重新 `cargo build --release --locked` 更新可执行文件）；
-3. 重新在后台静默启动 `wisp_bridge --quiet`，校验 `http://127.0.0.1:19421/status`（带头 `X-Wisp-Bridge: wisp-local-v1`）在线后，用浏览器打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js` 让我一键完成油猴脚本升级。
+3. Windows 执行新版 `.\install-autostart.ps1` 安装并立即启动登录任务，其他平台重新启动 `wisp_bridge --quiet`。校验 `http://127.0.0.1:19421/status`（带头 `X-Wisp-Bridge: wisp-local-v1`）在线后，用浏览器打开 `http://127.0.0.1:19421/wisp-study-bridge.user.js` 让我一键完成油猴脚本升级。
 ```
 
 ### 3. 遇到个别新期刊抓不到时的 AI 自动读日志排障 Prompt
@@ -121,7 +125,7 @@ flowchart LR
      ```powershell
      powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1
      ```
-     *(若不想开机自启，平时双击 `start-background.vbs` 即可后台无窗口运行；卸载自启执行 `powershell -ExecutionPolicy Bypass -File .\install-autostart.ps1 -Uninstall`。)*
+     计划任务仅在当前用户登录时运行，无需保存密码。未安装任务时，双击 `start-background.vbs` 可单次运行，不会注册任务。停止、恢复和卸载命令见下方常见问题。
 
 2. **安装浏览器油猴脚本**
    - 确保浏览器（Edge / Chrome / Firefox）已安装 [Tampermonkey](https://www.tampermonkey.net/) 扩展。
@@ -169,6 +173,21 @@ cargo build --release --locked
 ### 3. 个别文件拉取失败如何排查？
 点击网页浮窗右上角的 **`📋`** 按钮（或访问 `http://127.0.0.1:19421/logs`），即可查看每次拉取的请求链路、HTTP 状态码、重试次数、`Content-Type` 以及错误分类；本地同时落盘于 `logs/bridge.log` 与 `logs/bridge.jsonl`。
 
+### 4. Windows 上如何管理后台和排查断线？
+
+登录任务运行 `start-background.vbs` 并等待接收端结束。接收端非零退出后，启动器依次等待 2、5、15 秒，最多重启 3 次。连续存活两分钟后重置次数。计划任务另有针对任务执行失败的重试设置。只在系统成功启动任务并且启动器仍能运行时，才有进程级自动恢复。重启不会重发论文或文件。
+
+请在安装目录的 PowerShell 中执行。主动停止前先等入库结束，直接在任务管理器结束 EXE 可能触发恢复。
+
+| 操作 | 命令 |
+| --- | --- |
+| 安装、修复或升级后重新注册 | `.\install-autostart.ps1` |
+| 停止并停用任务，重新登录后也保持停止 | `.\install-autostart.ps1 -Stop` |
+| 恢复已安装的任务 | `.\install-autostart.ps1 -Start` 或双击 `start-background.vbs` |
+| 停止并卸载自启，保留文件和日志 | `.\install-autostart.ps1 -Uninstall` |
+
+若浮窗提示本地接收端未连接，先恢复任务，再点「重新连接」。如果提示 Bridge 已连接，请根据 Wisp Study 的具体错误处理。运行记录在 `logs/runtime.jsonl`，包含 UTC 时间、版本、程序路径、PID、监听端口、启动错误，以及启动器能观察到的退出码和下次重试间隔。文件超过 1 MiB 后，接收端下次写入时保留一份 `.old`。整棵进程树同时终止、断电等情况可能没有退出码。日志与论文入库记录分开，分享前请隐去本机路径。
+
 ---
 
 ## 开发验证
@@ -178,6 +197,8 @@ node --test tests/*.test.cjs
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
+# Windows PowerShell 7，可选。在独立目录和端口注册临时任务，实测恢复后卸载
+.\tests\autostart.ps1
 ```
 
 浏览器脚本与日志页测试使用 Node.js 内置测试框架，无需安装 npm 依赖。Rust 测试使用模拟 MCP 服务。如果已安装兼容的 Wisp，还会通过 `--data-dir` 启用独立测试库验证 PDF、附件和微信 Markdown。更新油猴脚本后需重新编译接收端。
@@ -192,6 +213,7 @@ wisp-bridge/
 │   └── main.rs                 # 本地 HTTP 接收端、wisp mcp 连接池、魔数校验、审稿嗅探与端到端测试
 ├── src/identity.rs             # 论文匹配和附件归属校验
 ├── src/diagnostics.rs          # 统一清洗与诊断记录
+├── src/runtime.rs              # 接收端运行日志
 ├── src/logs.html               # 本地入库记录与核对页面
 ├── tests/                      # 离线脚本与日志页面回归测试
 ├── wisp-study-bridge.user.js   # Tampermonkey 浏览器端脚本（Shadow DOM 可拖拽贴边浮窗）

@@ -9,7 +9,7 @@ assert.ok(split > 0);
 const body = source.slice(0,split) + `
   globalThis.api = {
     state, saveRecentPaperCtx, collectMetadata, scanCandidates, groupKey, selectMissing,
-    refreshStatus, associatePaper, runIngest, stopDownload, fetchSmartBytes, fetchItemWithFallbacks,
+    refreshStatus, bridgePostIngest, associatePaper, runIngest, stopDownload, fetchSmartBytes, fetchItemWithFallbacks,
     contextLabelForLink, retryWaitMs, extractDoiFromText, dedupeUrlKey, estimateBytes,
     replace({getStatus,send,log,download}) {
       if (getStatus) bridgeGetStatus=getStatus;
@@ -140,6 +140,70 @@ test('out-of-order status responses never restore the older library',async()=>{
   resolvers.A(status('A','old'));await old;
   assert.equal(p.state.selectedLibrary,'B');
   assert.equal(p.state.matched.id,'new');
+});
+
+test('a loopback failure clears stale online state; reconnect is read-only and keeps choices',async()=>{
+  const calls=[];
+  const p=page(article.url,{gm:req=>{
+    calls.push(req);
+    if (calls.length===2) return req.onerror({});
+    req.onload({status:200,responseText:JSON.stringify({ok:true,bridgeVersion:'0.6.1',...status('A')})});
+  }});
+  const item={...main('m',cell+'/main.pdf'),choice:false,note:'kept',localBytes:Uint8Array.of(42)};
+  Object.assign(p.state,{meta:article,items:[item]});
+  await p.refreshStatus();
+  assert.equal(p.state.online,true);
+  await p.refreshStatus();
+  assert.match(p.state.connectionError,/本地 Wisp Bridge.*127\.0\.0\.1:19421.*start-background\.vbs/);
+  assert.equal(p.state.online,false);
+  assert.equal(p.state.bridgeAlive,false);
+  assert.equal(p.state.libraries.length,0);
+  assert.equal(p.state.matched,null);
+  assert.equal(p.state.selectedLibrary,'A');
+  await p.runIngest();
+  await p.refreshStatus();
+  assert.equal(p.state.online,true);
+  assert.equal(p.state.connectionError,'');
+  assert.equal(item.checked,false);
+  assert.equal(item.note,'kept');
+  assert.equal(item.localBytes[0],42);
+  assert.equal(calls.length,3);
+  assert.ok(calls.every(req=>req.method==='GET' && new URL(req.url).pathname==='/status'));
+  assert.equal(new URL(calls[2].url).searchParams.get('library'),'A');
+});
+
+test('timeout, status zero and live Wisp errors have distinct recovery messages',async()=>{
+  for(const [reply,pattern,alive] of [
+    [r=>r.ontimeout(),/响应超时/,false],
+    [r=>r.onload({status:0}),/未连接到本地/,false],
+    [r=>r.onload({status:503,responseText:JSON.stringify({bridgeOnline:true,error:'缺少 cli.json'})}),/Bridge 已连接.*缺少 cli.json/,true],
+    [r=>r.onload({status:403,responseText:'{}'}),/HTTP 403/,false],
+  ]){
+    const p=page(article.url,{gm:reply});
+    p.state.meta=article;
+    await p.refreshStatus();
+    assert.match(p.state.connectionError,pattern);
+    assert.equal(p.state.bridgeAlive,alive);
+    assert.equal(p.state.online,false);
+    assert.equal(p.state.pending,false);
+  }
+});
+
+test('a late connection failure cannot replace a newer status and a lost write is never replayed',async()=>{
+  const calls=[];
+  const p=page(article.url,{gm:req=>calls.push(req)});
+  p.state.meta=article;
+  const old=p.refreshStatus('A'),current=p.refreshStatus('B');
+  calls[1].onload({status:200,responseText:JSON.stringify({ok:true,...status('B')})});
+  await current;
+  calls[0].onerror({});
+  await old;
+  assert.equal(p.state.online,true);
+  assert.equal(p.state.connectionError,'');
+  const write=p.bridgePostIngest({});
+  calls[2].onerror({});
+  await assert.rejects(write,/写入结果未确认/);
+  assert.equal(calls.filter(r=>r.method==='POST').length,1);
 });
 
 test('files, notes, paper and library are frozen while a download is in flight',async()=>{

@@ -2,7 +2,7 @@
 // @name         Wisp Study 内网全文与附件助手
 // @namespace    https://github.com/jarxunlai/wisp-bridge
 // @homepageURL  https://github.com/jarxunlai/wisp-bridge
-// @version      0.6.0
+// @version      0.6.1
 // @description  在期刊与微信公众号页面复用浏览器会话，一键将正文（PDF / 结构化 Markdown）、补充材料（Supplement / 副表）、推文配图与同行评议（Peer Review）送入本地 Wisp Study 文献库
 // @author       Wisp Study Local Bridge
 // @match        *://*/*
@@ -66,7 +66,7 @@
 (function () {
   'use strict';
 
-  const SCRIPT_VERSION = '0.6.0';
+  const SCRIPT_VERSION = '0.6.1';
   const BRIDGE_BASE = 'http://127.0.0.1:19421';
   const BRIDGE_HEADER = 'wisp-local-v1';
 
@@ -1287,13 +1287,30 @@
     });
   }
 
+  // Only translate failures on the loopback transport. A publisher's download
+  // errors and a live receiver's Wisp/MCP errors have different remedies.
+  async function requestBridge(opts) {
+    let timedOut = false;
+    try {
+      const res = await gmRequest(opts);
+      if (res.status) return res;
+    } catch (err) {
+      timedOut = err.message === '请求超时';
+    }
+    const message = timedOut
+      ? '本地 Wisp Bridge 响应超时，请稍后重试。'
+      : '未连接到本地 Wisp Bridge（127.0.0.1:19421）。请确认后台已启动，或双击安装目录的 start-background.vbs。';
+    const warning = opts.method === 'POST' ? '写入结果未确认，请先核对库中记录，避免重复提交。' : '';
+    throw Object.assign(new Error(message + warning), { bridgeOffline: true });
+  }
+
   async function bridgeGetStatus(meta, libraryId) {
     const q = new URLSearchParams();
     if (meta.doi) q.set('doi', meta.doi);
     if (meta.pmid) q.set('pmid', meta.pmid);
     if (meta.title) q.set('title', meta.title);
     if (libraryId) q.set('library', libraryId);
-    const res = await gmRequest({
+    const res = await requestBridge({
       method: 'GET',
       url: `${BRIDGE_BASE}/status?${q.toString()}`,
       headers: { 'X-Wisp-Bridge': BRIDGE_HEADER },
@@ -1302,15 +1319,15 @@
     let parsed = null;
     try { parsed = JSON.parse(res.responseText || '{}'); } catch {}
     if (res.status !== 200 || !parsed || !parsed.ok) {
-      const err = new Error((parsed && parsed.error) || `HTTP ${res.status}`);
-      if (parsed && parsed.bridgeOnline) err._bridgeOnline = true;
-      throw err;
+      const detail = parsed?.error || (res.status === 200 ? '本地接口返回了无效数据' : `HTTP ${res.status}`);
+      const message = parsed?.bridgeOnline ? 'Bridge 已连接，查询 Wisp Study 失败。' + detail : detail;
+      throw Object.assign(new Error(message), { bridgeResponded: true, _bridgeOnline: !!parsed?.bridgeOnline });
     }
     return parsed;
   }
 
   async function bridgePostIngest(payload) {
-    const res = await gmRequest({
+    const res = await requestBridge({
       method: 'POST',
       url: `${BRIDGE_BASE}/ingest`,
       headers: {
@@ -1901,6 +1918,7 @@
     listFolded: false,
     online: false,
     bridgeAlive: false,
+    connectionError: '',
     busy: false,
     statusText: '',
     statusTone: 'muted',
@@ -2156,6 +2174,7 @@
     const library = libOverride || state.selectedLibrary;
     state.pending = true;
     state.online = false;
+    state.connectionError = '';
     state.matched = null;
     if (!afterRun) { state.statusText = ''; state.guideMode = ''; }
     render();
@@ -2191,9 +2210,17 @@
     } catch (err) {
       if (revision !== state.revision || state.meta !== meta) return;
       state.online = false;
-      state.statusTone = 'err';
-      state.statusText = err.message || '请确认本地 wisp_bridge 已启动';
-      if (err?._bridgeOnline) state.bridgeAlive = true;
+      if (err.bridgeOffline || err.bridgeResponded) {
+        state.bridgeAlive = !!err._bridgeOnline;
+        state.connectionError = err.message;
+        if (!state.bridgeAlive) {
+          state.libraries = [];
+          state.bridgeVersion = state.wispVersion = '';
+        }
+      } else {
+        state.statusTone = 'err';
+        state.statusText = err.message || '查询失败，请重试';
+      }
     } finally {
       if (revision === state.revision && state.meta === meta) { state.pending = false; render(); }
     }
@@ -2569,7 +2596,7 @@
         : (meta.isWechat ? '已在库(缺全文)' : '已在库(缺PDF)');
       tipSummary = `${heldTag} · ${tipSummary}`;
     } else if (!state.online) {
-      tipSummary = '未连接本地 wisp_bridge';
+      tipSummary = state.pending ? '正在查询文献库…' : state.connectionError || state.statusText || '尚未连接文献库';
     }
     tipSummary += '\n左键展开面板 · 右键打开关闭/禁用选项 · 按住可拖动（拖到边缘自动贴边隐身）';
 
@@ -2765,9 +2792,13 @@
                 <select id="wisp-lib" ${state.busy || !state.libraries.length ? 'disabled' : ''}>
                   ${state.libraries.length
                     ? state.libraries.map(l => `<option value="${escapeAttr(l.id)}" ${l.id === state.selectedLibrary ? 'selected' : ''}>${escapeHtml(l.name)} (${l.papers}篇)${l.active ? ' · 当前' : ''}</option>`).join('')
-                    : `<option value="">${state.bridgeAlive ? '等待连接 Wisp Study (wisp)' : '未连接到 wisp_bridge'}</option>`}
+                    : `<option value="">${state.pending ? '正在查询文献库…' : state.bridgeAlive ? '未能查询 Wisp Study' : '未连接到 Wisp Bridge'}</option>`}
                 </select>
               </div>
+              ${state.connectionError ? `<div class="pref-banner" role="alert">
+                <span>${escapeHtml(state.connectionError)}</span>
+                <button type="button" class="link-btn" id="wisp-reconnect">重新连接</button>
+              </div>` : ''}
               ${state.bridgeVersion && state.bridgeVersion!==SCRIPT_VERSION ? `<div class="problem">版本不一致 · 脚本 ${SCRIPT_VERSION} / 接收端 ${escapeHtml(state.bridgeVersion)}　<a href="${BRIDGE_BASE}/wisp-study-bridge.user.js" target="_blank" rel="noopener">检查脚本</a></div>`:''}
               <div class="meta-box">
                 <div class="meta-title">${escapeHtml(meta.title || state.matched?.title || meta.doi || (meta.pmid && 'PMID '+meta.pmid) || '请先关联原论文')}</div>
@@ -3006,6 +3037,7 @@
       return;
     }
     on('wisp-rescan',()=>rescan(false));
+    on('wisp-reconnect',()=>refreshStatus());
     on('edit-identity',()=>{state.editIdentity=!state.editIdentity;render();});
     const identityInput=shadow.getElementById('identity-value');
     if (identityInput) {
